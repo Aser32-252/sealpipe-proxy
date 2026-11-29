@@ -1,0 +1,33 @@
+{
+  "name": "sealpipe-proxy",
+  "version": "2.2.1",
+  "description": "Zero-dependency modular multi-hop HTTP, SOCKS5 (+UDP) & Linux TUN proxy/VPN (Onion & PTP + Stream Mux + TLS/WSS Transport)",
+  "license": "AGPL-3.0-only",
+  "contributors": [
+    {
+      "name": "Jing Lee"
+    }
+  ],
+  "type": "module",
+  "main": "./index.mjs",
+  "exports": {
+    ".": "./index.mjs",
+    "./config": "./config.mjs",
+    "./modes": "./modes/index.mjs",
+    "./modes/onion": "./modes/onion.mjs",
+    "./modes/ptp": "./modes/ptp.mjs",
+    "./ingress/http": "./ingress/http.mjs",
+    "./ingress/socks5": "./ingress/socks5.mjs",
+    "./ingress/tun": "./ingress/tun.mjs",
+    "./tunnel": "./tunnel.mjs",
+    "./mux": "./mux.mjs",
+    "./transport": "./transport.mjs",
+    "./crypto": "./crypto.mjs"
+  },
+  "bin": {
+    "sealpipe-proxy": "./cli.mjs"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}
