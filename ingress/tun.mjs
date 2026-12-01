@@ -1,4 +1,4 @@
-import { execFileSync, spawnSync } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import dgram from 'node:dgram';
 import dns from 'node:dns';
 import { EventEmitter } from 'node:events';
@@ -6,6 +6,7 @@ import fs from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import {
   loadAuthorizedKeys,
   loadPrivateKey,
@@ -19,6 +20,7 @@ import {
   compileDomainRules,
   createDnsResolver,
 } from './dns.mjs';
+import { detectMacOsPrimaryNetworkService } from './sysproxy.mjs';
 
 // Linux <linux/if_tun.h> constants (x86_64, arm64, arm, x86, riscv64)
 const TUNSETIFF = 0x400454ca;
@@ -55,6 +57,15 @@ export function parseIpv4Cidr(cidrStr) {
   };
 }
 
+export function prefixLenToIpv4Netmask(prefixLen) {
+  const p = Number(prefixLen);
+  if (!Number.isInteger(p) || p < 0 || p > 32) {
+    throw new Error(`Invalid IPv4 prefix length: ${prefixLen}`);
+  }
+  const maskU32 = p === 0 ? 0 : ((0xffffffff << (32 - p)) >>> 0);
+  return uint32ToIpv4(maskU32);
+}
+
 export function normalizeIpv4RouteCidr(cidrOrIp) {
   const [ipPart, prefixPart] = String(cidrOrIp).trim().split('/');
   const prefixLen = prefixPart !== undefined ? Number(prefixPart) : 32;
@@ -75,7 +86,13 @@ function expandRouteSpecTokens(specs = []) {
     const item = String(rawItem || '').trim();
     if (!item) continue;
 
-    const looksLikePath = item.startsWith('/') || item.startsWith('./') || item.startsWith('../');
+    const looksLikePath =
+      item.startsWith('/') ||
+      item.startsWith('./') ||
+      item.startsWith('../') ||
+      item.startsWith('.\\') ||
+      item.startsWith('..\\') ||
+      /^[a-zA-Z]:[\\/]/.test(item);
     if (fs.existsSync(item) && fs.statSync(item).isFile()) {
       const lines = fs.readFileSync(item, 'utf8').split(/\r?\n/);
       for (const rawLine of lines) {
@@ -354,6 +371,492 @@ export function openTunDevice(ifname = 'sp0', options = {}) {
       timer.unref?.();
     },
   };
+}
+
+// --- Cross-Platform Framed Pipe TUN Bridge (macOS utun & Windows Wintun) ---
+
+export function createFramedPipeTunAdapter(child, actualName, { onPacket = null, configureImpl = null, leftover = null } = {}) {
+  const emitter = new EventEmitter();
+  let closed = false;
+  let procExited = false;
+  let closeWaiters = [];
+  let rxBuf = Buffer.alloc(0);
+  let rxOffset = 0;
+
+  const finalizeClose = () => {
+    if (procExited) return;
+    procExited = true;
+    const waiters = closeWaiters;
+    closeWaiters = [];
+    for (const fn of waiters) fn();
+    emitter.emit('close');
+  };
+
+  const feedChunk = (chunk) => {
+    if (closed || chunk.length === 0) return;
+    if (rxOffset >= rxBuf.length) {
+      rxBuf = chunk;
+      rxOffset = 0;
+    } else if (rxOffset > 0) {
+      rxBuf = Buffer.concat([rxBuf.subarray(rxOffset), chunk]);
+      rxOffset = 0;
+    } else {
+      rxBuf = Buffer.concat([rxBuf, chunk]);
+    }
+
+    while (rxBuf.length - rxOffset >= 2) {
+      const pktLen = rxBuf.readUInt16BE(rxOffset);
+      if (pktLen === 0) {
+        rxOffset += 2;
+        continue;
+      }
+      if (rxBuf.length - rxOffset < 2 + pktLen) {
+        break;
+      }
+      const pkt = Buffer.from(rxBuf.subarray(rxOffset + 2, rxOffset + 2 + pktLen));
+      rxOffset += 2 + pktLen;
+      if (typeof onPacket === 'function') onPacket(pkt);
+      emitter.emit('packet', pkt);
+    }
+
+    if (rxOffset === rxBuf.length) {
+      rxBuf = Buffer.alloc(0);
+      rxOffset = 0;
+    } else if (rxOffset > 32768) {
+      rxBuf = Buffer.from(rxBuf.subarray(rxOffset));
+      rxOffset = 0;
+    }
+  };
+
+  child.stdout.on('data', feedChunk);
+  child.stdout.on('error', () => {});
+  child.stdin.on('error', () => {});
+  child.once('exit', () => finalizeClose());
+  child.once('error', (err) => {
+    if (emitter.listenerCount('error') > 0) emitter.emit('error', err);
+    finalizeClose();
+  });
+
+  if (leftover && leftover.length > 0) {
+    queueMicrotask(() => feedChunk(leftover));
+  }
+
+  return {
+    name: actualName,
+    pid: child.pid,
+    events: emitter,
+    configure(cfg) {
+      if (typeof configureImpl === 'function') {
+        configureImpl(cfg);
+      }
+    },
+    write(packet) {
+      if (closed || procExited || !child.stdin.writable || packet.length === 0 || packet.length > 65535) {
+        return false;
+      }
+      if (child.stdin.writableLength > DEFAULT_MAX_QUEUE_BYTES) {
+        return false;
+      }
+      const frame = Buffer.allocUnsafe(2 + packet.length);
+      frame.writeUInt16BE(packet.length, 0);
+      packet.copy(frame, 2);
+      child.stdin.write(frame);
+      return true;
+    },
+    close(cb) {
+      if (typeof cb === 'function') {
+        if (procExited) {
+          queueMicrotask(cb);
+          return;
+        }
+        closeWaiters.push(cb);
+      }
+      if (closed) return;
+      closed = true;
+      try { child.stdin.end(); } catch {}
+      const killTimer = setTimeout(() => {
+        if (!procExited) {
+          try { child.kill('SIGTERM'); } catch {}
+        }
+        finalizeClose();
+      }, 600);
+      killTimer.unref?.();
+    },
+  };
+}
+
+function spawnTunHelperProcess(bin, args, spawnOpts = {}, timeoutMs = 10_000) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(bin, args, {
+      ...spawnOpts,
+      stdio: ['pipe', 'pipe', 'pipe'],
+      windowsHide: true,
+    });
+
+    let settled = false;
+    let initBuf = Buffer.alloc(0);
+    let stderrText = '';
+
+    const timer = setTimeout(() => {
+      try { child.kill('SIGTERM'); } catch {}
+      done(new Error(`Timed out initializing TUN helper (${bin})${stderrText ? `: ${stderrText.trim()}` : ''}`));
+    }, timeoutMs);
+    timer.unref?.();
+
+    const done = (err, result) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      child.stdout.off('data', onStdout);
+      child.stderr.off('data', onStderr);
+      child.off('error', onError);
+      child.off('exit', onEarlyExit);
+      if (err) reject(err);
+      else resolve(result);
+    };
+
+    const onStderr = (chunk) => {
+      stderrText += chunk.toString('utf8');
+    };
+    const onError = (err) => done(err);
+    const onEarlyExit = (code) => {
+      done(new Error(`TUN helper exited with code ${code}: ${stderrText.trim() || 'unknown error'}`));
+    };
+    const onStdout = (chunk) => {
+      initBuf = initBuf.length === 0 ? chunk : Buffer.concat([initBuf, chunk]);
+      const nlIdx = initBuf.indexOf(0x0a); // '\n'
+      if (nlIdx === -1) return;
+
+      const firstLine = initBuf.subarray(0, nlIdx).toString('utf8').replace(/\r$/, '').trim();
+      const leftover = initBuf.subarray(nlIdx + 1);
+      if (!firstLine.startsWith('READY:')) {
+        try { child.kill('SIGTERM'); } catch {}
+        done(new Error(`Unexpected TUN helper handshake "${firstLine}" (${stderrText.trim()})`));
+        return;
+      }
+      const actualName = firstLine.slice('READY:'.length).trim();
+      done(null, { child, actualName, leftover });
+    };
+
+    child.stdout.on('data', onStdout);
+    child.stderr.on('data', onStderr);
+    child.once('error', onError);
+    child.once('exit', onEarlyExit);
+  });
+}
+
+const DARWIN_UTUN_PERL_CODE = [
+  'use strict; use warnings; use IO::Select;',
+  'my $req = $ARGV[0] || ""; my $unit = 0;',
+  'if ($req =~ /^utun(\\d+)$/i) { $unit = int($1) + 1; }',
+  'socket(my $u, 32, 2, 2) or die "socket(PF_SYSTEM) failed: $!\\n";',
+  'my $ci = pack("Ia96", 0, "com.apple.net.utun_control");',
+  'ioctl($u, 0xc0644e03, $ci) or die "ioctl(CTLIOCGINFO) failed: $!\\n";',
+  'my ($cid) = unpack("I", $ci);',
+  'my $sa = pack("CCSIIIIIII", 32, 32, 2, $cid, $unit, 0, 0, 0, 0, 0);',
+  'if (!connect($u, $sa)) {',
+  '  if ($unit != 0) { $sa = pack("CCSIIIIIII", 32, 32, 2, $cid, 0, 0, 0, 0, 0); connect($u, $sa) or die "connect(utun) failed (run with sudo): $!\\n"; }',
+  '  else { die "connect(utun) failed (run with sudo): $!\\n"; }',
+  '}',
+  'my $raw = getsockopt($u, 2, 2); die "getsockopt(UTUN_OPT_IFNAME) failed: $!\\n" unless defined $raw;',
+  'my ($ifn) = unpack("Z*", $raw);',
+  'binmode(STDIN); binmode(STDOUT); select(STDOUT); $| = 1;',
+  'syswrite(STDOUT, "READY:$ifn\\n");',
+  'my $af4 = pack("N", 2); my $sel = IO::Select->new(\\*STDIN, $u); my $ib = "";',
+  'while (my @rd = $sel->can_read()) {',
+  '  for my $fh (@rd) {',
+  '    if ($fh == $u) {',
+  '      my $p = ""; my $n = sysread($u, $p, 65540); next if !defined($n) || $n <= 4;',
+  '      next if unpack("N", substr($p, 0, 4)) != 2;',
+  '      my $ip = substr($p, 4); my $fr = pack("n", length($ip)) . $ip;',
+  '      my $o = 0; my $fl = length($fr);',
+  '      while ($o < $fl) { my $w = syswrite(STDOUT, $fr, $fl - $o, $o); last unless defined $w; $o += $w; }',
+  '    } else {',
+  '      my $c = ""; my $n = sysread(STDIN, $c, 65536);',
+  '      if (!defined($n) || $n == 0) { close($u); exit(0); }',
+  '      $ib .= $c;',
+  '      while (length($ib) >= 2) {',
+  '        my $pl = unpack("n", substr($ib, 0, 2)); last if length($ib) < 2 + $pl;',
+  '        my $ip = substr($ib, 2, $pl); substr($ib, 0, 2 + $pl, "");',
+  '        syswrite($u, $af4 . $ip);',
+  '      }',
+  '    }',
+  '  }',
+  '}',
+].join('\n');
+
+async function openDarwinUtunDevice(ifname = 'utun', options = {}) {
+  const { onPacket = null } = options;
+  const { child, actualName, leftover } = await spawnTunHelperProcess('/usr/bin/perl', ['-e', DARWIN_UTUN_PERL_CODE, ifname || '']);
+  return createFramedPipeTunAdapter(child, actualName, {
+    onPacket,
+    leftover,
+    configureImpl({ ip, gatewayIp, prefixLen = 24, mtu = 1400 }) {
+      const parsed = parseIpv4Cidr(`${ip}/${prefixLen}`);
+      const peerIp = gatewayIp || uint32ToIpv4((parsed.networkUint32 + 1) >>> 0);
+      const netmask = prefixLenToIpv4Netmask(parsed.prefixLen);
+      execFileSync('ifconfig', [actualName, 'inet', parsed.ip, peerIp, 'netmask', netmask, 'mtu', String(mtu), 'up']);
+      spawnSync('route', ['-n', 'add', '-net', parsed.subnetCidr, '-interface', actualName], { stdio: 'ignore' });
+    },
+  });
+}
+
+const WIN32_WINTUN_CSHARP_SOURCE = `
+using System;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Security.Cryptography;
+using System.Text;
+using System.Threading;
+
+public static class SealPipeWintunBridge {
+  [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+  private static extern IntPtr LoadLibrary(string lpFileName);
+
+  [DllImport("kernel32.dll", CharSet = CharSet.Ansi, SetLastError = true)]
+  private static extern IntPtr GetProcAddress(IntPtr hModule, string procName);
+
+  [DllImport("kernel32.dll", SetLastError = true)]
+  private static extern uint WaitForSingleObject(IntPtr hHandle, uint dwMilliseconds);
+
+  [DllImport("kernel32.dll", SetLastError = true)]
+  private static extern bool SetEvent(IntPtr hEvent);
+
+  [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+  private delegate IntPtr CreateAdapterDelegate([MarshalAs(UnmanagedType.LPWStr)] string name, [MarshalAs(UnmanagedType.LPWStr)] string tunnelType, ref Guid guid);
+  [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+  private delegate IntPtr OpenAdapterDelegate([MarshalAs(UnmanagedType.LPWStr)] string name);
+  [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+  private delegate void CloseAdapterDelegate(IntPtr adapter);
+  [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+  private delegate IntPtr StartSessionDelegate(IntPtr adapter, uint capacity);
+  [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+  private delegate void EndSessionDelegate(IntPtr session);
+  [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+  private delegate IntPtr GetReadWaitEventDelegate(IntPtr session);
+  [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+  private delegate IntPtr ReceivePacketDelegate(IntPtr session, out uint packetSize);
+  [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+  private delegate void ReleaseReceivePacketDelegate(IntPtr session, IntPtr packet);
+  [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+  private delegate IntPtr AllocateSendPacketDelegate(IntPtr session, uint packetSize);
+  [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+  private delegate void SendPacketDelegate(IntPtr session, IntPtr packet);
+
+  private static T Bind<T>(IntPtr mod, string name) where T : class {
+    IntPtr p = GetProcAddress(mod, name);
+    if (p == IntPtr.Zero) throw new InvalidOperationException("Missing export in wintun.dll: " + name);
+    return Marshal.GetDelegateForFunctionPointer(p, typeof(T)) as T;
+  }
+
+  private static bool ReadExact(Stream s, byte[] buf, int count) {
+    int off = 0;
+    while (off < count) {
+      int n = s.Read(buf, off, count - off);
+      if (n <= 0) return false;
+      off += n;
+    }
+    return true;
+  }
+
+  public static int Run(string dllPath, string adapterName) {
+    IntPtr mod = LoadLibrary(dllPath);
+    if (mod == IntPtr.Zero) {
+      Console.Error.WriteLine("LoadLibrary failed for wintun.dll (" + Marshal.GetLastWin32Error() + "): " + dllPath);
+      return 2;
+    }
+
+    var createAdapter = Bind<CreateAdapterDelegate>(mod, "WintunCreateAdapter");
+    var openAdapter = Bind<OpenAdapterDelegate>(mod, "WintunOpenAdapter");
+    var closeAdapter = Bind<CloseAdapterDelegate>(mod, "WintunCloseAdapter");
+    var startSession = Bind<StartSessionDelegate>(mod, "WintunStartSession");
+    var endSession = Bind<EndSessionDelegate>(mod, "WintunEndSession");
+    var getReadEvent = Bind<GetReadWaitEventDelegate>(mod, "WintunGetReadWaitEvent");
+    var recvPacket = Bind<ReceivePacketDelegate>(mod, "WintunReceivePacket");
+    var releasePacket = Bind<ReleaseReceivePacketDelegate>(mod, "WintunReleaseReceivePacket");
+    var allocSend = Bind<AllocateSendPacketDelegate>(mod, "WintunAllocateSendPacket");
+    var sendPacket = Bind<SendPacketDelegate>(mod, "WintunSendPacket");
+
+    IntPtr stale = openAdapter(adapterName);
+    if (stale != IntPtr.Zero) {
+      closeAdapter(stale);
+    }
+
+    byte[] hash;
+    using (var md5 = MD5.Create()) {
+      hash = md5.ComputeHash(Encoding.UTF8.GetBytes("sealpipe-wintun:" + adapterName));
+    }
+    Guid guid = new Guid(hash);
+
+    IntPtr adapter = createAdapter(adapterName, "SealPipe", ref guid);
+    if (adapter == IntPtr.Zero) {
+      Console.Error.WriteLine("WintunCreateAdapter failed (win32=" + Marshal.GetLastWin32Error() + "). Ensure terminal is running as Administrator.");
+      return 3;
+    }
+
+    IntPtr session = IntPtr.Zero;
+    try {
+      session = startSession(adapter, 0x400000);
+      if (session == IntPtr.Zero) {
+        Console.Error.WriteLine("WintunStartSession failed (win32=" + Marshal.GetLastWin32Error() + ")");
+        return 4;
+      }
+
+      IntPtr readEvent = getReadEvent(session);
+      Stream stdout = Console.OpenStandardOutput();
+      Stream stdin = Console.OpenStandardInput();
+
+      byte[] readyBytes = Encoding.ASCII.GetBytes("READY:" + adapterName + "\\n");
+      stdout.Write(readyBytes, 0, readyBytes.Length);
+      stdout.Flush();
+
+      volatile bool running = true;
+      Thread rxThread = new Thread(() => {
+        byte[] outFrame = new byte[65538];
+        try {
+          while (running) {
+            bool wroteAny = false;
+            while (running) {
+              uint pktSize;
+              IntPtr pktPtr = recvPacket(session, out pktSize);
+              if (pktPtr == IntPtr.Zero) break;
+              try {
+                if (pktSize > 0 && pktSize <= 65535 && (Marshal.ReadByte(pktPtr) >> 4) == 4) {
+                  outFrame[0] = (byte)((pktSize >> 8) & 0xff);
+                  outFrame[1] = (byte)(pktSize & 0xff);
+                  Marshal.Copy(pktPtr, outFrame, 2, (int)pktSize);
+                  stdout.Write(outFrame, 0, 2 + (int)pktSize);
+                  wroteAny = true;
+                }
+              } finally {
+                releasePacket(session, pktPtr);
+              }
+            }
+            if (wroteAny) stdout.Flush();
+            if (running) WaitForSingleObject(readEvent, 200);
+          }
+        } catch {}
+      });
+      rxThread.IsBackground = true;
+      rxThread.Start();
+
+      byte[] hdr = new byte[2];
+      byte[] txBuf = new byte[65536];
+      while (ReadExact(stdin, hdr, 2)) {
+        int len = (hdr[0] << 8) | hdr[1];
+        if (len == 0) continue;
+        if (!ReadExact(stdin, txBuf, len)) break;
+        IntPtr dst = allocSend(session, (uint)len);
+        if (dst != IntPtr.Zero) {
+          Marshal.Copy(txBuf, 0, dst, len);
+          sendPacket(session, dst);
+        }
+      }
+
+      running = false;
+      SetEvent(readEvent);
+      rxThread.Join(400);
+      return 0;
+    } finally {
+      if (session != IntPtr.Zero) endSession(session);
+      if (adapter != IntPtr.Zero) closeAdapter(adapter);
+    }
+  }
+}
+`;
+
+export function locateWintunDll(explicitPath = null) {
+  const moduleDir = path.dirname(fileURLToPath(import.meta.url));
+  const archSubdir = process.arch === 'arm64' ? 'arm64' : (process.arch === 'ia32' ? 'x86' : 'amd64');
+  const candidates = [
+    explicitPath,
+    process.env.WINTUN_DLL_PATH,
+    path.resolve(process.cwd(), 'wintun.dll'),
+    path.resolve(process.cwd(), 'bin', archSubdir, 'wintun.dll'),
+    path.resolve(moduleDir, '..', 'wintun.dll'),
+    path.resolve(moduleDir, '..', '..', 'wintun.dll'),
+    process.env.SystemRoot ? path.join(process.env.SystemRoot, 'System32', 'wintun.dll') : null,
+  ].filter(Boolean);
+
+  for (const candidate of candidates) {
+    if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
+      return path.resolve(candidate);
+    }
+  }
+  return null;
+}
+
+async function openWindowsWintunDevice(ifname = 'sp0', options = {}) {
+  const { onPacket = null, wintunDll = null } = options;
+
+  const adminCheck = spawnSync('net', ['session'], { stdio: 'ignore', windowsHide: true });
+  if (adminCheck.status !== 0) {
+    throw new Error(
+      'Windows TUN mode requires an elevated Administrator terminal. Re-run as Administrator, or use rootless --socks / --system-proxy.',
+    );
+  }
+
+  const dllPath = locateWintunDll(wintunDll);
+  if (!dllPath) {
+    throw new Error(
+      `wintun.dll not found for arch "${process.arch}". Download official signed wintun.dll from https://www.wintun.net/ ` +
+      'and place it in the project directory (or pass --wintun-dll <path>).',
+    );
+  }
+
+  const psBootstrap = [
+    '$ErrorActionPreference = "Stop";',
+    'Add-Type -TypeDefinition $env:SEALPIPE_WINTUN_CS -Language CSharp;',
+    'exit ([SealPipeWintunBridge]::Run($env:SEALPIPE_WINTUN_DLL, $env:SEALPIPE_WINTUN_NAME));',
+  ].join(' ');
+
+  const { child, actualName, leftover } = await spawnTunHelperProcess(
+    'powershell.exe',
+    ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', psBootstrap],
+    {
+      env: {
+        ...process.env,
+        SEALPIPE_WINTUN_CS: WIN32_WINTUN_CSHARP_SOURCE,
+        SEALPIPE_WINTUN_DLL: dllPath,
+        SEALPIPE_WINTUN_NAME: ifname || 'sp0',
+      },
+    },
+    15_000,
+  );
+
+  return createFramedPipeTunAdapter(child, actualName, {
+    onPacket,
+    leftover,
+    configureImpl({ ip, prefixLen = 24, mtu = 1400 }) {
+      const parsed = parseIpv4Cidr(`${ip}/${prefixLen}`);
+      const netmask = prefixLenToIpv4Netmask(parsed.prefixLen);
+      execFileSync(
+        'netsh',
+        ['interface', 'ipv4', 'set', 'address', `name=${actualName}`, 'source=static', `addr=${parsed.ip}`, `mask=${netmask}`, 'gateway=none'],
+        { stdio: 'ignore', windowsHide: true },
+      );
+      spawnSync(
+        'netsh',
+        ['interface', 'ipv4', 'set', 'subinterface', actualName, `mtu=${mtu}`, 'store=active'],
+        { stdio: 'ignore', windowsHide: true },
+      );
+    },
+  });
+}
+
+export async function openTunDeviceAsync(ifname = 'sp0', options = {}) {
+  if (process.platform === 'linux') {
+    return openTunDevice(ifname, options);
+  }
+  if (process.platform === 'darwin') {
+    return openDarwinUtunDevice(ifname, options);
+  }
+  if (process.platform === 'win32') {
+    return openWindowsWintunDevice(ifname, options);
+  }
+  throw new Error(
+    `TUN mode is not supported on platform "${process.platform}". Supported platforms: linux, win32, darwin.`,
+  );
 }
 
 function setupLinuxExitNat(subnetCidr, tunName) {
@@ -649,8 +1152,51 @@ export function buildIpv4UdpPacket(srcIpUint32, srcPort, dstIpUint32, dstPort, p
   return pkt;
 }
 
-function discoverPhysicalDnsUpstream(physDev) {
-  if (physDev) {
+export function splitCidrToIpAndMask(cidr) {
+  const norm = normalizeIpv4RouteCidr(cidr);
+  const [networkIp, prefixStr] = norm.split('/');
+  return {
+    networkIp,
+    prefixLen: Number(prefixStr),
+    netmask: prefixLenToIpv4Netmask(Number(prefixStr)),
+  };
+}
+
+function discoverPhysicalDnsUpstream(physDev, platform = process.platform) {
+  if (platform === 'win32') {
+    try {
+      const res = spawnSync('netsh', ['interface', 'ipv4', 'show', 'dnsservers'], {
+        stdio: ['ignore', 'pipe', 'ignore'],
+        encoding: 'utf8',
+        windowsHide: true,
+      });
+      if (!res.error && res.status === 0 && res.stdout) {
+        const ipMatches = res.stdout.match(/\b(?:\d{1,3}\.){3}\d{1,3}\b/g) || [];
+        for (const ip of ipMatches) {
+          if (net.isIP(ip) === 4 && !ip.startsWith('127.') && !ip.startsWith('169.254.')) {
+            return `${ip}:53`;
+          }
+        }
+      }
+    } catch {}
+    return null;
+  }
+
+  if (platform === 'darwin') {
+    try {
+      const res = spawnSync('scutil', ['--dns'], { stdio: ['ignore', 'pipe', 'ignore'], encoding: 'utf8' });
+      if (!res.error && res.status === 0 && res.stdout) {
+        for (const line of res.stdout.split(/\r?\n/)) {
+          const m = line.match(/nameserver\[\d+\]\s*:\s*(\S+)/);
+          if (m && net.isIP(m[1]) === 4 && !m[1].startsWith('127.')) {
+            return `${m[1]}:53`;
+          }
+        }
+      }
+    } catch {}
+  }
+
+  if (platform === 'linux' && physDev) {
     try {
       const res = spawnSync('resolvectl', ['dns', physDev], { stdio: ['ignore', 'pipe', 'ignore'] });
       if (!res.error && res.status === 0 && res.stdout) {
@@ -758,7 +1304,130 @@ function setupLinuxTunSystemDns({
   return () => {};
 }
 
-function detectPhysicalGateway(probeIp, tunName) {
+function setupDarwinTunSystemDns({ gatewayIp, defaultRoute = false, tunnelDomainRules = null }) {
+  const hasSelective = Boolean(
+    tunnelDomainRules && (tunnelDomainRules.exact.size > 0 || tunnelDomainRules.suffixes.length > 0),
+  );
+  if (!defaultRoute && !hasSelective) return () => {};
+
+  const svc = detectMacOsPrimaryNetworkService();
+  const prevRes = spawnSync('networksetup', ['-getdnsservers', svc], { stdio: ['ignore', 'pipe', 'ignore'], encoding: 'utf8' });
+  const prevOut = (prevRes.stdout || '').trim();
+  const prevServers = (!prevOut || /aren't any DNS Servers/i.test(prevOut))
+    ? ['Empty']
+    : prevOut.split(/\r?\n/).map((s) => s.trim()).filter((s) => net.isIP(s) !== 0);
+
+  const setRes = spawnSync('networksetup', ['-setdnsservers', svc, gatewayIp], { stdio: 'ignore' });
+  if (setRes.status !== 0) return () => {};
+
+  spawnSync('dscacheutil', ['-flushcache'], { stdio: 'ignore' });
+  spawnSync('killall', ['-HUP', 'mDNSResponder'], { stdio: 'ignore' });
+
+  let restored = false;
+  const restore = () => {
+    if (restored) return;
+    restored = true;
+    process.off('exit', restore);
+    spawnSync('networksetup', ['-setdnsservers', svc, ...(prevServers.length > 0 ? prevServers : ['Empty'])], { stdio: 'ignore' });
+    spawnSync('dscacheutil', ['-flushcache'], { stdio: 'ignore' });
+    spawnSync('killall', ['-HUP', 'mDNSResponder'], { stdio: 'ignore' });
+  };
+  process.once('exit', restore);
+  return restore;
+}
+
+function setupWindowsTunSystemDns({ tunName, gatewayIp, defaultRoute = false, tunnelDomainRules = null }) {
+  const hasSelective = Boolean(
+    tunnelDomainRules && (tunnelDomainRules.exact.size > 0 || tunnelDomainRules.suffixes.length > 0),
+  );
+  if (!defaultRoute && !hasSelective) return () => {};
+
+  // Priority metric=1 ensures Windows Smart Multi-Homed Name Resolution (SMHNR) queries TUN first without leaking to LAN
+  spawnSync('netsh', ['interface', 'ipv4', 'set', 'interface', tunName, 'metric=1'], { stdio: 'ignore', windowsHide: true });
+  spawnSync(
+    'netsh',
+    ['interface', 'ipv4', 'set', 'dnsservers', `name=${tunName}`, 'static', gatewayIp, 'primary', 'validate=no'],
+    { stdio: 'ignore', windowsHide: true },
+  );
+  spawnSync('ipconfig', ['/flushdns'], { stdio: 'ignore', windowsHide: true });
+
+  return () => {
+    spawnSync('netsh', ['interface', 'ipv4', 'set', 'dnsservers', `name=${tunName}`, 'dhcp'], { stdio: 'ignore', windowsHide: true });
+    spawnSync('ipconfig', ['/flushdns'], { stdio: 'ignore', windowsHide: true });
+  };
+}
+
+function setupTunSystemDns(opts) {
+  if (process.platform === 'linux') return setupLinuxTunSystemDns(opts);
+  if (process.platform === 'darwin') return setupDarwinTunSystemDns(opts);
+  if (process.platform === 'win32') return setupWindowsTunSystemDns(opts);
+  return () => {};
+}
+
+export function parseDarwinRouteGetGateway(stdout, tunName = '') {
+  const gwMatch = stdout.match(/^\s*gateway:\s*(\S+)/m);
+  const devMatch = stdout.match(/^\s*interface:\s*(\S+)/m);
+  if (!devMatch || devMatch[1] === tunName) return null;
+  return {
+    via: gwMatch && net.isIP(gwMatch[1]) === 4 ? gwMatch[1] : null,
+    dev: devMatch[1],
+  };
+}
+
+export function parseWindowsRoutePrintGateway(stdout, excludeIfIp = '') {
+  let best = null;
+  for (const rawLine of stdout.split(/\r?\n/)) {
+    const parts = rawLine.trim().split(/\s+/);
+    // Active route line: 0.0.0.0   0.0.0.0   192.168.1.1   192.168.1.42   25
+    if (parts.length >= 5 && parts[0] === '0.0.0.0' && parts[1] === '0.0.0.0') {
+      const gw = parts[2];
+      const ifIp = parts[3];
+      const metric = Number(parts[4]);
+      if (net.isIP(gw) === 4 && net.isIP(ifIp) === 4 && ifIp !== excludeIfIp && Number.isFinite(metric)) {
+        if (!best || metric < best.metric) {
+          best = { via: gw, dev: ifIp, ifAddr: ifIp, metric };
+        }
+      }
+    }
+  }
+  return best;
+}
+
+function detectPhysicalGateway(probeIp, tunName, platform = process.platform) {
+  if (platform === 'darwin') {
+    const target = probeIp && !probeIp.startsWith('127.') ? probeIp : 'default';
+    try {
+      const res = spawnSync('route', ['-n', 'get', target], { stdio: ['ignore', 'pipe', 'ignore'], encoding: 'utf8' });
+      if (!res.error && res.status === 0) {
+        const parsed = parseDarwinRouteGetGateway(res.stdout || '', tunName);
+        if (parsed) return parsed;
+      }
+    } catch {}
+    if (target !== 'default') {
+      try {
+        const res = spawnSync('route', ['-n', 'get', 'default'], { stdio: ['ignore', 'pipe', 'ignore'], encoding: 'utf8' });
+        if (!res.error && res.status === 0) {
+          return parseDarwinRouteGetGateway(res.stdout || '', tunName);
+        }
+      } catch {}
+    }
+    return null;
+  }
+
+  if (platform === 'win32') {
+    try {
+      const res = spawnSync('route', ['print', '-4', '0.0.0.0'], {
+        stdio: ['ignore', 'pipe', 'ignore'],
+        encoding: 'utf8',
+        windowsHide: true,
+      });
+      if (!res.error && res.status === 0) {
+        return parseWindowsRoutePrintGateway(res.stdout || '');
+      }
+    } catch {}
+    return null;
+  }
+
   if (probeIp && !probeIp.startsWith('127.')) {
     try {
       const routeOut = execFileSync('ip', ['-4', 'route', 'get', probeIp]).toString('utf8');
@@ -796,6 +1465,233 @@ function runIpBatch(lines) {
   }
 }
 
+function resolveWindowsInterfaceIndex(tunName, runCmd) {
+  const res = runCmd('netsh', ['interface', 'ipv4', 'show', 'interfaces']);
+  if (res.status === 0 && res.stdout) {
+    for (const rawLine of res.stdout.split(/\r?\n/)) {
+      const m = rawLine.trim().match(/^(\d+)\s+\d+\s+\d+\s+\S+\s+(.+)$/);
+      if (m && m[2].trim().toLowerCase() === tunName.toLowerCase()) {
+        return m[1];
+      }
+    }
+  }
+  return null;
+}
+
+export function installDarwinClientTunRoutes({
+  tunName,
+  gatewayIp,
+  entryIp = null,
+  phys = null,
+  defaultRoute = false,
+  excludeCidrs = [],
+  includeCidrs = [],
+  runCmd = (bin, args) => spawnSync(bin, args, { stdio: ['ignore', 'pipe', 'pipe'], encoding: 'utf8' }),
+}) {
+  const delCommands = [];
+  const staticProtected = new Set();
+  const dynamicRoutes = new Map();
+
+  const addBypassCidr = (cidr) => {
+    if (!phys || !phys.via) return;
+    const norm = normalizeIpv4RouteCidr(cidr);
+    staticProtected.add(norm);
+    const isHost = norm.endsWith('/32');
+    const targetArg = isHost ? norm.slice(0, -3) : norm;
+    const flag = isHost ? '-host' : '-net';
+    runCmd('route', ['-n', 'delete', flag, targetArg]);
+    runCmd('route', ['-n', 'add', flag, targetArg, phys.via]);
+    delCommands.push(['-n', 'delete', flag, targetArg, phys.via]);
+  };
+
+  const addTunCidr = (cidr) => {
+    const norm = normalizeIpv4RouteCidr(cidr);
+    staticProtected.add(norm);
+    const isHost = norm.endsWith('/32');
+    const targetArg = isHost ? norm.slice(0, -3) : norm;
+    const flag = isHost ? '-host' : '-net';
+    runCmd('route', ['-n', 'delete', flag, targetArg]);
+    if (gatewayIp) {
+      runCmd('route', ['-n', 'add', flag, targetArg, gatewayIp]);
+      delCommands.push(['-n', 'delete', flag, targetArg, gatewayIp]);
+    } else {
+      runCmd('route', ['-n', 'add', flag, targetArg, '-interface', tunName]);
+      delCommands.push(['-n', 'delete', flag, targetArg, '-interface', tunName]);
+    }
+  };
+
+  if (defaultRoute && entryIp && !entryIp.startsWith('127.')) {
+    addBypassCidr(`${entryIp}/32`);
+  }
+  for (const cidr of excludeCidrs) {
+    if (defaultRoute && entryIp && cidr === `${entryIp}/32`) continue;
+    addBypassCidr(cidr);
+  }
+  if (defaultRoute && gatewayIp) {
+    runCmd('route', ['-n', 'add', '-net', '0.0.0.0/1', gatewayIp]);
+    runCmd('route', ['-n', 'add', '-net', '128.0.0.0/1', gatewayIp]);
+    delCommands.push(['-n', 'delete', '-net', '0.0.0.0/1', gatewayIp]);
+    delCommands.push(['-n', 'delete', '-net', '128.0.0.0/1', gatewayIp]);
+  }
+  for (const cidr of includeCidrs) {
+    addTunCidr(cidr);
+  }
+
+  function evictIfNeeded() {
+    while (dynamicRoutes.size >= MAX_DYNAMIC_TUN_ROUTES) {
+      const oldest = dynamicRoutes.keys().next().value;
+      if (!oldest) break;
+      const args = dynamicRoutes.get(oldest);
+      dynamicRoutes.delete(oldest);
+      if (args) runCmd('route', args);
+    }
+  }
+
+  return {
+    phys,
+    entryIp,
+    addBypassIps(ipv4List) {
+      if (!phys || !phys.via || !ipv4List) return;
+      for (const ip of ipv4List) {
+        if (net.isIP(ip) !== 4 || ip.startsWith('127.') || ip === gatewayIp) continue;
+        const cidr = `${ip}/32`;
+        if (staticProtected.has(cidr) || dynamicRoutes.has(cidr)) continue;
+        evictIfNeeded();
+        runCmd('route', ['-n', 'add', '-host', ip, phys.via]);
+        dynamicRoutes.set(cidr, ['-n', 'delete', '-host', ip, phys.via]);
+      }
+    },
+    addTunnelIps(ipv4List) {
+      if (defaultRoute || !gatewayIp || !ipv4List) return;
+      for (const ip of ipv4List) {
+        if (net.isIP(ip) !== 4 || ip.startsWith('127.') || ip === entryIp || ip === gatewayIp) continue;
+        const cidr = `${ip}/32`;
+        if (staticProtected.has(cidr) || dynamicRoutes.has(cidr)) continue;
+        evictIfNeeded();
+        runCmd('route', ['-n', 'add', '-host', ip, gatewayIp]);
+        dynamicRoutes.set(cidr, ['-n', 'delete', '-host', ip, gatewayIp]);
+      }
+    },
+    cleanup() {
+      for (const args of Array.from(dynamicRoutes.values()).reverse()) {
+        runCmd('route', args);
+      }
+      dynamicRoutes.clear();
+      for (const args of delCommands.reverse()) {
+        runCmd('route', args);
+      }
+    },
+  };
+}
+
+export function installWindowsClientTunRoutes({
+  tunName,
+  gatewayIp,
+  entryIp = null,
+  phys = null,
+  defaultRoute = false,
+  excludeCidrs = [],
+  includeCidrs = [],
+  runCmd = (bin, args) => spawnSync(bin, args, { stdio: ['ignore', 'pipe', 'pipe'], encoding: 'utf8', windowsHide: true }),
+}) {
+  const tunIfIdx = resolveWindowsInterfaceIndex(tunName, runCmd);
+  const delCommands = [];
+  const staticProtected = new Set();
+  const dynamicRoutes = new Map();
+
+  const addBypassCidr = (cidr) => {
+    if (!phys || !phys.via) return;
+    const { networkIp, netmask } = splitCidrToIpAndMask(cidr);
+    const norm = normalizeIpv4RouteCidr(cidr);
+    staticProtected.add(norm);
+    runCmd('route', ['delete', networkIp, 'mask', netmask]);
+    runCmd('route', ['add', networkIp, 'mask', netmask, phys.via, 'metric', '1']);
+    delCommands.push(['delete', networkIp, 'mask', netmask, phys.via]);
+  };
+
+  const addTunCidr = (cidr) => {
+    if (!gatewayIp) return;
+    const { networkIp, netmask } = splitCidrToIpAndMask(cidr);
+    const norm = normalizeIpv4RouteCidr(cidr);
+    staticProtected.add(norm);
+    const addArgs = ['add', networkIp, 'mask', netmask, gatewayIp, 'metric', '2'];
+    if (tunIfIdx) addArgs.push('IF', tunIfIdx);
+    runCmd('route', addArgs);
+    delCommands.push(['delete', networkIp, 'mask', netmask, gatewayIp]);
+  };
+
+  if (defaultRoute && entryIp && !entryIp.startsWith('127.')) {
+    addBypassCidr(`${entryIp}/32`);
+  }
+  for (const cidr of excludeCidrs) {
+    if (defaultRoute && entryIp && cidr === `${entryIp}/32`) continue;
+    addBypassCidr(cidr);
+  }
+  if (defaultRoute && gatewayIp) {
+    const r1 = ['add', '0.0.0.0', 'mask', '128.0.0.0', gatewayIp, 'metric', '2'];
+    const r2 = ['add', '128.0.0.0', 'mask', '128.0.0.0', gatewayIp, 'metric', '2'];
+    if (tunIfIdx) {
+      r1.push('IF', tunIfIdx);
+      r2.push('IF', tunIfIdx);
+    }
+    runCmd('route', r1);
+    runCmd('route', r2);
+    delCommands.push(['delete', '0.0.0.0', 'mask', '128.0.0.0', gatewayIp]);
+    delCommands.push(['delete', '128.0.0.0', 'mask', '128.0.0.0', gatewayIp]);
+  }
+  for (const cidr of includeCidrs) {
+    addTunCidr(cidr);
+  }
+
+  function evictIfNeeded() {
+    while (dynamicRoutes.size >= MAX_DYNAMIC_TUN_ROUTES) {
+      const oldest = dynamicRoutes.keys().next().value;
+      if (!oldest) break;
+      const args = dynamicRoutes.get(oldest);
+      dynamicRoutes.delete(oldest);
+      if (args) runCmd('route', args);
+    }
+  }
+
+  return {
+    phys,
+    entryIp,
+    addBypassIps(ipv4List) {
+      if (!phys || !phys.via || !ipv4List) return;
+      for (const ip of ipv4List) {
+        if (net.isIP(ip) !== 4 || ip.startsWith('127.') || ip === gatewayIp) continue;
+        const cidr = `${ip}/32`;
+        if (staticProtected.has(cidr) || dynamicRoutes.has(cidr)) continue;
+        evictIfNeeded();
+        runCmd('route', ['add', ip, 'mask', '255.255.255.255', phys.via, 'metric', '1']);
+        dynamicRoutes.set(cidr, ['delete', ip, 'mask', '255.255.255.255', phys.via]);
+      }
+    },
+    addTunnelIps(ipv4List) {
+      if (defaultRoute || !gatewayIp || !ipv4List) return;
+      for (const ip of ipv4List) {
+        if (net.isIP(ip) !== 4 || ip.startsWith('127.') || ip === entryIp || ip === gatewayIp) continue;
+        const cidr = `${ip}/32`;
+        if (staticProtected.has(cidr) || dynamicRoutes.has(cidr)) continue;
+        evictIfNeeded();
+        const addArgs = ['add', ip, 'mask', '255.255.255.255', gatewayIp, 'metric', '2'];
+        if (tunIfIdx) addArgs.push('IF', tunIfIdx);
+        runCmd('route', addArgs);
+        dynamicRoutes.set(cidr, ['delete', ip, 'mask', '255.255.255.255', gatewayIp]);
+      }
+    },
+    cleanup() {
+      for (const args of Array.from(dynamicRoutes.values()).reverse()) {
+        runCmd('route', args);
+      }
+      dynamicRoutes.clear();
+      for (const args of delCommands.reverse()) {
+        runCmd('route', args);
+      }
+    },
+  };
+}
+
 async function installClientTunRoutes({
   tunName,
   gatewayIp,
@@ -818,6 +1714,30 @@ async function installClientTunRoutes({
   const phys = (defaultRoute || excludeCidrs.length > 0)
     ? detectPhysicalGateway(entryIp || excludeCidrs[0]?.split('/')[0], tunName)
     : null;
+
+  if (process.platform === 'darwin') {
+    return installDarwinClientTunRoutes({
+      tunName,
+      gatewayIp,
+      entryIp,
+      phys,
+      defaultRoute,
+      excludeCidrs,
+      includeCidrs,
+    });
+  }
+
+  if (process.platform === 'win32') {
+    return installWindowsClientTunRoutes({
+      tunName,
+      gatewayIp,
+      entryIp,
+      phys,
+      defaultRoute,
+      excludeCidrs,
+      includeCidrs,
+    });
+  }
 
   const addBatch = [];
   const delBatch = [];
@@ -932,6 +1852,7 @@ export async function createLocalTun(options = {}) {
     dnsNoAaaa = true,
     dohTlsCa = undefined,
     dohTlsInsecure = false,
+    wintunDll = null,
     key,
     mode = 'onion',
     pool = null,
@@ -1035,7 +1956,8 @@ export async function createLocalTun(options = {}) {
       })
     : null;
 
-  const tun = openTunDevice(ifname, {
+  const tun = await openTunDeviceAsync(ifname, {
+    wintunDll,
     onPacket: (pkt) => {
       if (closed) return;
       if (pkt.length < 20 || (pkt[0] >> 4) !== 4) return;
@@ -1118,7 +2040,7 @@ export async function createLocalTun(options = {}) {
     currentEffectiveMtu = effectiveMtu;
 
     if (configure) {
-      tun.configure({ ip: assignedIp, prefixLen, mtu: effectiveMtu });
+      tun.configure({ ip: assignedIp, gatewayIp, prefixLen, mtu: effectiveMtu });
     }
     if (
       configure &&
@@ -1136,7 +2058,7 @@ export async function createLocalTun(options = {}) {
       });
     }
     if (configure && !configuredOnce && enableDns && systemDns && gatewayIp) {
-      cleanupSystemDns = setupLinuxTunSystemDns({
+      cleanupSystemDns = setupTunSystemDns({
         tunName: tun.name,
         gatewayIp,
         defaultRoute,

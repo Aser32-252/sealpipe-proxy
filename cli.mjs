@@ -12,6 +12,7 @@ import {
   createLocalSocks5Proxy,
   createLocalTun,
   createRelayServer,
+  enableSystemProxy,
   extractConfigFlag,
   listModes,
   loadProxyRoleConfig,
@@ -26,7 +27,7 @@ Roles:
   keygen   Generate an Ed25519 identity keypair (<out>.key + <out>.pub)
   relay    Run an intermediate repeater/relay (--mode onion | ptp | both)
   exit     Run the exit proxy / UDP / TUN gateway server
-  client   Run local HTTP/HTTPS, SOCKS5 (+UDP), and/or Linux TUN client
+  client   Run local HTTP/HTTPS, SOCKS5 (+UDP), DNS (+DoH), and/or L3 TUN client (Linux, Windows, macOS)
 
 Modes:
   onion    Nested end-to-end encryption (Client <-> Exit E2EE; relays are blind)
@@ -75,7 +76,9 @@ Options (client):
   -l, --listen <endpoint>  Local HTTP/HTTPS proxy address (default: 127.0.0.1:8080)
       --no-http            Disable local HTTP/HTTPS proxy listener
   -s, --socks <endpoint>   Local SOCKS5 + UDP proxy address (e.g. 127.0.0.1:1080)
-      --tun <ifname>       Enable Linux L3 TUN interface (e.g. sp0; auto-assigns IP from exit)
+      --system-proxy       Auto-configure OS system proxy (Windows WinInet, macOS networksetup, Linux GNOME)
+      --tun <ifname>       Enable L3 TUN interface (Linux /dev/net/tun, Windows wintun.dll, macOS utun)
+      --wintun-dll <file>  Explicit path to signed wintun.dll on Windows (default: auto-search)
       --tun-cidr <cidr>    Request a specific client TUN IP/prefix (e.g. 10.99.0.2/24)
       --tun-mtu <bytes>    Override local TUN MTU (default: negotiated from exit)
       --tun-default-route  Route system IPv4 traffic (0.0.0.0/1 + 128.0.0.0/1) via TUN
@@ -142,7 +145,9 @@ function runKeygen(argv) {
   fs.mkdirSync(path.dirname(path.resolve(privPath)), { recursive: true });
   const id = generateIdentity(values.name);
   fs.writeFileSync(privPath, id.privateKeyPem, { mode: 0o600 });
-  fs.chmodSync(privPath, 0o600);
+  if (process.platform !== 'win32') {
+    fs.chmodSync(privPath, 0o600);
+  }
   fs.writeFileSync(pubPath, `${id.publicKeyLine}\n`, { mode: 0o644 });
 
   console.error(`Generated Ed25519 identity:`);
@@ -333,7 +338,9 @@ async function runClient(argv, preloadedCfg = null) {
       listen: { type: 'string', short: 'l' },
       'no-http': { type: 'boolean' },
       socks: { type: 'string', short: 's' },
+      'system-proxy': { type: 'boolean' },
       tun: { type: 'string' },
+      'wintun-dll': { type: 'string' },
       'tun-cidr': { type: 'string' },
       'tun-mtu': { type: 'string' },
       'tun-default-route': { type: 'boolean' },
@@ -441,6 +448,7 @@ async function runClient(argv, preloadedCfg = null) {
 
   const closers = [];
 
+  let boundHttpAddr = null;
   if (enableHttp) {
     const httpProxy = createLocalHttpProxy({
       key,
@@ -458,13 +466,18 @@ async function runClient(argv, preloadedCfg = null) {
       onError: (err) => log(`[proxy-client:http] Circuit error: ${formatError(err)}`),
     });
 
-    httpProxy.listen(httpListen, () => {
-      const muxInfo = useMux ? `mux-pool=${poolSize}` : 'mux=off';
-      log(`[proxy-client] Local HTTP/HTTPS proxy on ${formatEndpoint(httpProxy.server.address())} | mode=${mode} | ${muxInfo} | hops=${hops.length}`);
+    await new Promise((resolve) => {
+      httpProxy.listen(httpListen, () => {
+        boundHttpAddr = httpProxy.server.address();
+        const muxInfo = useMux ? `mux-pool=${poolSize}` : 'mux=off';
+        log(`[proxy-client] Local HTTP/HTTPS proxy on ${formatEndpoint(boundHttpAddr)} | mode=${mode} | ${muxInfo} | hops=${hops.length}`);
+        resolve();
+      });
     });
     closers.push((cb) => httpProxy.close(cb));
   }
 
+  let boundSocksAddr = null;
   if (enableSocks) {
     const socksProxy = createLocalSocks5Proxy({
       key,
@@ -483,10 +496,27 @@ async function runClient(argv, preloadedCfg = null) {
       onError: (err) => log(`[proxy-client:socks5] Circuit error: ${formatError(err)}`),
     });
 
-    socksProxy.listen(socksListen, () => {
-      log(`[proxy-client] Local SOCKS5 (+UDP) proxy on ${formatEndpoint(socksProxy.server.address())} | mode=${mode} | hops=${hops.length}`);
+    await new Promise((resolve) => {
+      socksProxy.listen(socksListen, () => {
+        boundSocksAddr = socksProxy.server.address();
+        log(`[proxy-client] Local SOCKS5 (+UDP) proxy on ${formatEndpoint(boundSocksAddr)} | mode=${mode} | hops=${hops.length}`);
+        resolve();
+      });
     });
     closers.push((cb) => socksProxy.close(cb));
+  }
+
+  const useSystemProxy = values['system-proxy'] ?? cfg.systemProxy ?? false;
+  if (useSystemProxy) {
+    const sysProxy = enableSystemProxy({
+      httpEndpoint: boundHttpAddr || httpListen || null,
+      socksEndpoint: boundSocksAddr || socksListen || null,
+    });
+    log(`[proxy-client:sysproxy] OS system proxy enabled via ${sysProxy.backend} -> ${sysProxy.target}`);
+    closers.push((cb) => {
+      sysProxy.close();
+      cb();
+    });
   }
 
   if (enableDns) {
@@ -534,6 +564,7 @@ async function runClient(argv, preloadedCfg = null) {
       dnsDirectUpstream: dnsDirect,
       dnsNoAaaa: !dnsKeepAaaa,
       dohTlsInsecure,
+      wintunDll: values['wintun-dll'] ?? cfgTun?.wintunDll ?? null,
       key,
       mode,
       pool: sharedPool,

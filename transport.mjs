@@ -80,7 +80,22 @@ export function parseEndpoint(spec, defaultHost = '127.0.0.1') {
     if (!sockPath) throw new TypeError('Empty unix socket path');
     return { protocol: 'unix', path: sockPath };
   }
-  if (str.startsWith('/') || str.startsWith('./') || str.startsWith('../')) {
+  if (str.startsWith('pipe:')) {
+    const pipeName = str.slice(5).replace(/^[\\/]+/, '');
+    if (!pipeName) throw new TypeError('Empty Windows named pipe name');
+    return { protocol: 'unix', path: `\\\\.\\pipe\\${pipeName}` };
+  }
+  if (str.startsWith('\\\\.\\pipe\\') || str.startsWith('//./pipe/')) {
+    return { protocol: 'unix', path: str.replace(/\//g, '\\') };
+  }
+  if (
+    str.startsWith('/') ||
+    str.startsWith('./') ||
+    str.startsWith('../') ||
+    str.startsWith('.\\') ||
+    str.startsWith('..\\') ||
+    /^[a-zA-Z]:[\\/]/.test(str)
+  ) {
     return { protocol: 'unix', path: str };
   }
 
@@ -163,6 +178,9 @@ export function formatEndpoint(ep) {
 }
 
 export function prepareUnixSocketPath(sockPath) {
+  if (!sockPath || sockPath.startsWith('\\\\.\\pipe\\') || sockPath.startsWith('//./pipe/')) {
+    return;
+  }
   if (!fs.existsSync(sockPath)) return;
   const stat = fs.lstatSync(sockPath);
   if (!stat.isSocket()) {
@@ -977,10 +995,15 @@ export function resolveKeySpecFromConfig(value, baseDir) {
 export function resolveEndpointFromConfig(endpoint, baseDir) {
   if (!endpoint || typeof endpoint !== 'string') return endpoint;
   const trimmed = endpoint.trim();
-  if (trimmed.startsWith('./') || trimmed.startsWith('../')) {
+  if (
+    trimmed.startsWith('./') ||
+    trimmed.startsWith('../') ||
+    trimmed.startsWith('.\\') ||
+    trimmed.startsWith('..\\')
+  ) {
     return path.resolve(baseDir, trimmed);
   }
-  if (trimmed.startsWith('unix:./') || trimmed.startsWith('unix:../')) {
+  if (trimmed.startsWith('unix:./') || trimmed.startsWith('unix:../') || trimmed.startsWith('unix:.\\') || trimmed.startsWith('unix:..\\')) {
     return `unix:${path.resolve(baseDir, trimmed.slice(5))}`;
   }
   return trimmed;

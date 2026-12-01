@@ -285,7 +285,13 @@ function expandSpecList(specs = []) {
     const item = String(rawItem || '').trim();
     if (!item) continue;
 
-    const looksLikePath = item.startsWith('/') || item.startsWith('./') || item.startsWith('../');
+    const looksLikePath =
+      item.startsWith('/') ||
+      item.startsWith('./') ||
+      item.startsWith('../') ||
+      item.startsWith('.\\') ||
+      item.startsWith('..\\') ||
+      /^[a-zA-Z]:[\\/]/.test(item);
     if (fs.existsSync(item) && fs.statSync(item).isFile()) {
       const lines = fs.readFileSync(item, 'utf8').split(/\r?\n/);
       for (const rawLine of lines) {

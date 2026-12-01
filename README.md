@@ -1,6 +1,6 @@
 # sealpipe-proxy
 
-A portable, modular multi-hop proxy and VPN (`HTTP/HTTPS`, `SOCKS5 + UDP`, `DNS + DoH`, `Linux L3 TUN`) built on **SealPipe** with **zero external dependencies** (standard Node.js ≥ 20 modules and built-in OS networking utilities only).
+A portable, modular multi-hop proxy and VPN (`HTTP/HTTPS`, `SOCKS5 + UDP`, `DNS + DoH`, `Cross-Platform L3 TUN` on Linux, Windows, and macOS) built on **SealPipe** with **zero external npm dependencies** (standard Node.js ≥ 20 modules and built-in OS networking interfaces only).
 
 Supports **arbitrary relay chains (`0..N` hops)**, a pluggable routing mode architecture (`modes/onion.mjs`, `modes/ptp.mjs`, plus custom plugins via `registerMode`), standard `HTTPS/WebSocket` carrier transport (`wss://` + `--fallback`), and **default stream & datagram multiplexing** over a pool of pre-warmed persistent circuits (`--pool 2`) with automatic reconnection, session key ratcheting, and make-before-break circuit rotation.
 
@@ -9,7 +9,7 @@ Supports **arbitrary relay chains (`0..N` hops)**, a pluggable routing mode arch
 ## Module Layout
 
 - `modes/` — pluggable circuit construction modes (`onion.mjs`, `ptp.mjs`, registry `modes/index.mjs`).
-- `ingress/` — local ingress adapters (`ingress/http.mjs`, `ingress/socks5.mjs`, `ingress/dns.mjs`, `ingress/tun.mjs`) sharing a common `MuxCircuitPool`.
+- `ingress/` — local ingress adapters (`ingress/http.mjs`, `ingress/socks5.mjs`, `ingress/dns.mjs`, `ingress/sysproxy.mjs`, `ingress/tun.mjs`) sharing a common `MuxCircuitPool`.
 - `relay.mjs` / `exit.mjs` / `pool.mjs` — intermediate relay node, exit gateway (TCP + UDP + TUN/NAT), and multiplexed circuit pool.
 - `crypto.mjs` / `transport.mjs` / `tunnel.mjs` / `mux.mjs` — **SealPipe** core modules.
 
@@ -117,11 +117,17 @@ node cli.mjs client -m ptp \
 curl --socks5-hostname 127.0.0.1:1080 https://ifconfig.me
 ```
 
+Pass `--system-proxy` (`"systemProxy": true` in `config.json`) to automatically configure and restore OS-level proxy settings without administrator privileges on **Windows** (`HKCU` WinInet + live refresh), **macOS** (`networksetup`), and **Linux** (`gsettings`).
+
 ---
 
-## Linux L3 TUN Interface (`--tun`)
+## Cross-Platform L3 TUN Interface (`--tun` on Linux, Windows & macOS)
 
-In `--tun` mode, a kernel `/dev/net/tun` network interface is created without native addons — forwarding **arbitrary IPv4 packets** (`ICMP ping`, `TCP`, `UDP`, `QUIC`) transparently for private subnet bridging and remote workstation routing, while the Exit gateway automatically assigns client IPs from its pool and optionally configures `MASQUERADE` (`--nat`):
+In `--tun` mode, a native Layer 3 virtual interface is created without npm addons — forwarding **arbitrary IPv4 packets** (`ICMP ping`, `TCP`, `UDP`, `QUIC`) transparently for private subnet bridging and remote workstation routing, while the Exit gateway (`Linux`) automatically assigns client IPs from its pool and optionally configures `MASQUERADE` (`--nat`):
+
+- **Linux:** kernel `/dev/net/tun` + `iproute2` (`proto 199`) + `resolvectl` per-link DNS.
+- **Windows 10/11:** signed WireGuard [`wintun.dll`](https://www.wintun.net/) placed next to `cli.mjs` (or via `--wintun-dll <path>`) + `.NET` ring-buffer bridge + `netsh` / `route.exe` (run terminal as Administrator).
+- **macOS:** built-in kernel `utun` (`PF_SYSTEM` `com.apple.net.utun_control`) + BSD `route` + `networksetup` DNS (run with `sudo`).
 
 ```bash
 # Exit gateway (Linux server):
@@ -180,6 +186,7 @@ All roles (`client`, `relay`, `exit`) can be launched with `node cli.mjs -c conf
 
   "http": "127.0.0.1:8080",
   "socks": "127.0.0.1:1080",
+  "systemProxy": false,
 
   "dns": {
     "listen": null,

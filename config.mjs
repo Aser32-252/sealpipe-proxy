@@ -50,7 +50,13 @@ function resolveRouteListFromConfig(spec, baseDir) {
   for (const raw of items) {
     const str = String(raw || '').trim();
     if (!str) continue;
-    if (str.startsWith('./') || str.startsWith('../')) {
+    if (
+      str.startsWith('./') ||
+      str.startsWith('../') ||
+      str.startsWith('.\\') ||
+      str.startsWith('..\\') ||
+      /^[a-zA-Z]:[\\/]/.test(str)
+    ) {
       out.push(path.resolve(baseDir, str));
       continue;
     }
@@ -179,6 +185,7 @@ export function loadProxyRoleConfig(configPath) {
         exclude: resolveRouteListFromConfig(config.tun.exclude, baseDir),
         routes: resolveRouteListFromConfig(config.tun.routes, baseDir),
         dns: config.tun.dns !== undefined ? Boolean(config.tun.dns) : undefined,
+        wintunDll: config.tun.wintunDll ? resolvePathFromConfig(config.tun.wintunDll, baseDir) : undefined,
       };
     }
 
@@ -212,6 +219,7 @@ export function loadProxyRoleConfig(configPath) {
       http,
       socks,
       socksAuth,
+      systemProxy: config.systemProxy !== undefined ? Boolean(config.systemProxy) : undefined,
       tun,
       dns,
       hops,
