@@ -4,6 +4,14 @@ export { MuxCircuitPool } from './pool.mjs';
 export { createLocalHttpProxy } from './ingress/http.mjs';
 export { createLocalSocks5Proxy } from './ingress/socks5.mjs';
 export {
+  createDnsResolver,
+  createLocalDnsProxy,
+  parseDnsPacket,
+  parseDnsUpstream,
+  compileDomainRules,
+  matchesDomainRules,
+} from './ingress/dns.mjs';
+export {
   openTunDevice,
   createLocalTun,
   createExitTunGateway,

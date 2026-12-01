@@ -7,6 +7,7 @@ import {
   MuxCircuitPool,
   createExitServer,
   createExitTunGateway,
+  createLocalDnsProxy,
   createLocalHttpProxy,
   createLocalSocks5Proxy,
   createLocalTun,
@@ -59,6 +60,7 @@ Options (exit):
   -a, --auth <file>        Authorized keys (client.pub for onion, last-relay.pub for ptp)
       --open               Allow any valid Ed25519 peer without whitelist
       --no-udp             Disable multiplexed UDP forwarding on exit
+      --dns-server <list>  Upstream resolvers for exit lookups (e.g. 1.1.1.1,9.9.9.9; default: system)
       --tun <ifname>       Enable Linux L3 TUN gateway interface (e.g. sp0)
       --tun-cidr <cidr>    Exit TUN gateway IP & client pool (default: 10.99.0.1/24)
       --tun-mtu <bytes>    TUN interface MTU (default: 1400)
@@ -80,6 +82,11 @@ Options (client):
       --tun-exclude <spec> Bypass TUN via physical gateway (IP, CIDR, domain, or file; repeatable)
       --tun-route <spec>   Route specific target via TUN (IP, CIDR, domain, or file; repeatable)
       --no-tun-config      Skip ip addr/link setup (use pre-configured rootless TUN)
+      --no-tun-dns         Disable built-in DNS on TUN gateway IP (and resolvectl integration)
+      --dns <endpoint>     Local DNS server over the tunnel, UDP+TCP (e.g. 127.0.0.1:5353)
+      --dns-upstream <u>   Tunnel DNS upstream: 1.1.1.1:53, tcp://9.9.9.9:53, https://1.1.1.1/dns-query
+      --dns-direct <u>     Direct (non-tunnel) DNS for --tun-exclude domains (default: auto-detect)
+      --dns-aaaa           Keep AAAA answers (default: suppressed, since TUN is IPv4-only)
   -k, --key <file>         Client private key (.key)
       --hop <ep>,<pub>     Intermediate relay (supports tcp, tls://, ws://, wss://host:443/path)
   -e, --exit <ep>,<pub>    Exit server (or first static repeater when relays use --next)
@@ -227,6 +234,7 @@ function runExit(argv, preloadedCfg = null) {
       auth: { type: 'string', short: 'a' },
       open: { type: 'boolean' },
       'no-udp': { type: 'boolean' },
+      'dns-server': { type: 'string' },
       tun: { type: 'string' },
       'tun-cidr': { type: 'string' },
       'tun-mtu': { type: 'string' },
@@ -293,6 +301,7 @@ function runExit(argv, preloadedCfg = null) {
     allowAnyClient: Boolean(allowOpen),
     allowUdp,
     tunGateway,
+    dnsServers: values['dns-server'] ?? cfg.dnsServers ?? null,
     protocol: listenEp.protocol,
     wsPath: listenEp.wsPath,
     tlsCert,
@@ -331,6 +340,11 @@ async function runClient(argv, preloadedCfg = null) {
       'tun-exclude': { type: 'string', multiple: true },
       'tun-route': { type: 'string', multiple: true },
       'no-tun-config': { type: 'boolean' },
+      'no-tun-dns': { type: 'boolean' },
+      dns: { type: 'string' },
+      'dns-upstream': { type: 'string' },
+      'dns-direct': { type: 'string' },
+      'dns-aaaa': { type: 'boolean' },
       key: { type: 'string', short: 'k' },
       hop: { type: 'string', multiple: true },
       exit: { type: 'string', short: 'e' },
@@ -378,6 +392,14 @@ async function runClient(argv, preloadedCfg = null) {
   const cfgTun = cfg.tun && cfg.tun.enabled !== false ? cfg.tun : null;
   const tunName = values.tun ?? (cfgTun ? cfgTun.name : null);
 
+  const cfgDns = cfg.dns && typeof cfg.dns === 'object' ? cfg.dns : {};
+  const dnsListen = values.dns ?? (cfg.dns !== false ? cfgDns.listen : null) ?? null;
+  const dnsUpstream = values['dns-upstream'] ?? cfgDns.upstream ?? '1.1.1.1:53';
+  const dnsDirect = values['dns-direct'] ?? cfgDns.direct ?? null;
+  const dnsKeepAaaa = values['dns-aaaa'] ?? cfgDns.aaaa ?? false;
+  const dohTlsInsecure = cfgDns.tlsInsecure ?? false;
+  const tunDnsEnabled = values['no-tun-dns'] ? false : (cfg.dns === false ? false : (cfgTun?.dns ?? true));
+
   let httpListen = null;
   if (values['no-http']) {
     httpListen = null;
@@ -387,20 +409,21 @@ async function runClient(argv, preloadedCfg = null) {
     httpListen = null;
   } else if (typeof cfg.http === 'string') {
     httpListen = cfg.http;
-  } else if (!hasConfig || (!socksListen && !tunName)) {
+  } else if (!hasConfig || (!socksListen && !tunName && !dnsListen)) {
     httpListen = '127.0.0.1:8080';
   }
 
   const enableHttp = Boolean(httpListen);
   const enableSocks = Boolean(socksListen);
   const enableTun = Boolean(tunName);
-  if (!enableHttp && !enableSocks && !enableTun) {
-    die('No local ingress enabled: enable http, socks, or tun in config / CLI flags');
+  const enableDns = Boolean(dnsListen);
+  if (!enableHttp && !enableSocks && !enableTun && !enableDns) {
+    die('No local ingress enabled: enable http, socks, dns, or tun in config / CLI flags');
   }
 
   const log = (...a) => { if (!quiet) console.error(...a); };
 
-  const sharedPool = (useMux || enableSocks || enableTun)
+  const sharedPool = (useMux || enableSocks || enableTun || enableDns)
     ? new MuxCircuitPool({
         key,
         mode,
@@ -466,6 +489,25 @@ async function runClient(argv, preloadedCfg = null) {
     closers.push((cb) => socksProxy.close(cb));
   }
 
+  if (enableDns) {
+    const dnsProxy = createLocalDnsProxy({
+      key,
+      mode,
+      pool: sharedPool,
+      hops,
+      exit,
+      upstream: dnsUpstream,
+      directUpstream: dnsDirect,
+      noAaaa: !dnsKeepAaaa,
+      dohTlsInsecure,
+      onError: (err) => log(`[proxy-client:dns] ${formatError(err)}`),
+    });
+    dnsProxy.listen(dnsListen, () => {
+      log(`[proxy-client] Local DNS (UDP+TCP) on ${formatEndpoint(dnsProxy.address())} | upstream=${dnsUpstream} via tunnel`);
+    });
+    closers.push((cb) => dnsProxy.close(cb));
+  }
+
   if (enableTun) {
     const tunCidr = values['tun-cidr'] ?? cfgTun?.cidr ?? null;
     const rawMtu = values['tun-mtu'] ?? cfgTun?.mtu ?? null;
@@ -487,6 +529,11 @@ async function runClient(argv, preloadedCfg = null) {
       defaultRoute: Boolean(tunDefaultRoute),
       exclude: tunExclude,
       routes: tunRoutes,
+      dns: tunDnsEnabled,
+      dnsUpstream,
+      dnsDirectUpstream: dnsDirect,
+      dnsNoAaaa: !dnsKeepAaaa,
+      dohTlsInsecure,
       key,
       mode,
       pool: sharedPool,
@@ -495,8 +542,8 @@ async function runClient(argv, preloadedCfg = null) {
       tlsCa,
       tlsServername,
       tlsInsecure,
-      onConnect: ({ ifname, clientIp, gatewayIp, prefixLen, mtu }) => {
-        log(`[proxy-client:tun] Interface ${ifname} up (${clientIp}/${prefixLen} -> gw ${gatewayIp}, mtu=${mtu})`);
+      onConnect: ({ ifname, clientIp, gatewayIp, prefixLen, mtu, dnsServer }) => {
+        log(`[proxy-client:tun] Interface ${ifname} up (${clientIp}/${prefixLen} -> gw ${gatewayIp}, mtu=${mtu}${dnsServer ? `, dns=${dnsServer} -> ${dnsUpstream}` : ''})`);
       },
       onError: (err) => log(`[proxy-client:tun] Reconnect error: ${formatError(err)}`),
     });

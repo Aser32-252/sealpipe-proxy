@@ -1,6 +1,6 @@
 # sealpipe-proxy
 
-A portable, modular multi-hop proxy and VPN (`HTTP/HTTPS`, `SOCKS5 + UDP`, `Linux L3 TUN`) built on **SealPipe** with **zero external dependencies** (standard Node.js ≥ 20 modules and built-in OS networking utilities only).
+A portable, modular multi-hop proxy and VPN (`HTTP/HTTPS`, `SOCKS5 + UDP`, `DNS + DoH`, `Linux L3 TUN`) built on **SealPipe** with **zero external dependencies** (standard Node.js ≥ 20 modules and built-in OS networking utilities only).
 
 Supports **arbitrary relay chains (`0..N` hops)**, a pluggable routing mode architecture (`modes/onion.mjs`, `modes/ptp.mjs`, plus custom plugins via `registerMode`), standard `HTTPS/WebSocket` carrier transport (`wss://` + `--fallback`), and **default stream & datagram multiplexing** over a pool of pre-warmed persistent circuits (`--pool 2`) with automatic reconnection, session key ratcheting, and make-before-break circuit rotation.
 
@@ -9,7 +9,7 @@ Supports **arbitrary relay chains (`0..N` hops)**, a pluggable routing mode arch
 ## Module Layout
 
 - `modes/` — pluggable circuit construction modes (`onion.mjs`, `ptp.mjs`, registry `modes/index.mjs`).
-- `ingress/` — local ingress adapters (`ingress/http.mjs`, `ingress/socks5.mjs`, `ingress/tun.mjs`) sharing a common `MuxCircuitPool`.
+- `ingress/` — local ingress adapters (`ingress/http.mjs`, `ingress/socks5.mjs`, `ingress/dns.mjs`, `ingress/tun.mjs`) sharing a common `MuxCircuitPool`.
 - `relay.mjs` / `exit.mjs` / `pool.mjs` — intermediate relay node, exit gateway (TCP + UDP + TUN/NAT), and multiplexed circuit pool.
 - `crypto.mjs` / `transport.mjs` / `tunnel.mjs` / `mux.mjs` — **SealPipe** core modules.
 
@@ -136,15 +136,33 @@ sudo "$(which node)" cli.mjs client -m ptp -k ./keys/client.key \
   --tun-exclude ./bypass.txt
 ```
 
-File format for `--tun-exclude <file>` and `--tun-route <file>` (one IPv4 address, CIDR block, or hostname per line; multi-`A`-record domains automatically include all IPv4 addresses while skipping IPv6; all `proto 199` routes and Exit `nftables` tables are cleaned up automatically on shutdown):
+File format for `--tun-exclude <file>` and `--tun-route <file>` (one IPv4 address, CIDR block, exact hostname, or wildcard suffix `*.example.org` / `.internal` per line; exact domains resolve all IPv4 `A` records at startup while wildcard/domain matches dynamically inject `/32` `proto 199` routes on DNS resolution; all routes, `resolvectl` link bindings, and Exit `nftables` tables are cleaned up automatically on shutdown):
 ```text
-# Private subnets and direct endpoints
+# Private subnets, exact hosts, and dynamic wildcard suffixes
 198.51.100.10
 192.168.0.0/16
 git.example.org
+*.corp.internal
 ```
 
 > **Rootless `--tun` setup:** pre-create a persistent interface owned by an unprivileged user (`sudo ip tuntap add dev sp0 mode tun user $USER && sudo ip addr add 10.99.0.2/24 dev sp0 && sudo ip link set dev sp0 mtu 1400 up`) and pass `--no-tun-config` to the client.
+
+---
+
+## Built-in DNS Resolver, DoH & Split-Horizon Routing (`--dns` & TUN DNS)
+
+- **Automatic TUN DNS (`gatewayIp:53` + `resolvectl`):** when `--tun` is active, queries sent to the TUN gateway (`10.99.0.1:53`) are intercepted locally, cached in an `LRU` TTL cache with singleflight deduplication, and forwarded through the multiplexed tunnel (`1.1.1.1:53` by default, with automatic `TCP` retry on `TC=1`). On Linux systems running `systemd-resolved`, per-link DNS routing (`~.` or selective `~domain`) is registered automatically via `resolvectl` without modifying `/etc/resolv.conf`. IPv6 `AAAA` queries are answered with `NOERROR` (`ANCOUNT=0`) by default in IPv4 TUN mode (pass `--dns-aaaa` to keep `AAAA` records, or `--no-tun-dns` to disable).
+- **Standalone UDP + TCP DNS Proxy (`--dns`) & DNS-over-HTTPS (`--dns-upstream`):** expose a local RFC 1035 `UDP + TCP` resolver over the warm circuit pool using UDP, TCP, or RFC 8484 DoH upstreams:
+
+```bash
+node cli.mjs client -m ptp \
+  --no-http \
+  --dns 127.0.0.1:5353 \
+  --dns-upstream https://1.1.1.1/dns-query \
+  -k ./keys/client.key \
+  --hop wss://example.com:443/ws/example-path,./keys/r1.pub \
+  -e 203.0.113.9:5001,./keys/exit.pub
+```
 
 ---
 
@@ -163,10 +181,18 @@ All roles (`client`, `relay`, `exit`) can be launched with `node cli.mjs -c conf
   "http": "127.0.0.1:8080",
   "socks": "127.0.0.1:1080",
 
+  "dns": {
+    "listen": null,
+    "upstream": "1.1.1.1:53",
+    "direct": null,
+    "aaaa": false
+  },
+
   "tun": {
     "enabled": false,
     "name": "sp0",
     "mtu": 1320,
+    "dns": true,
     "defaultRoute": false,
     "exclude": ["./bypass.txt", "198.51.100.10"],
     "routes": []

@@ -1,7 +1,7 @@
 {
   "name": "sealpipe-proxy",
-  "version": "2.2.1",
-  "description": "Zero-dependency modular multi-hop HTTP, SOCKS5 (+UDP) & Linux TUN proxy/VPN (Onion & PTP + Stream Mux + TLS/WSS Transport)",
+  "version": "2.3.0",
+  "description": "Zero-dependency modular multi-hop HTTP, SOCKS5 (+UDP), DNS (+DoH) & Linux TUN proxy/VPN (Onion & PTP + Stream Mux + TLS/WSS Transport)",
   "license": "AGPL-3.0-only",
   "contributors": [
     {
@@ -18,6 +18,7 @@
     "./modes/ptp": "./modes/ptp.mjs",
     "./ingress/http": "./ingress/http.mjs",
     "./ingress/socks5": "./ingress/socks5.mjs",
+    "./ingress/dns": "./ingress/dns.mjs",
     "./ingress/tun": "./ingress/tun.mjs",
     "./tunnel": "./tunnel.mjs",
     "./mux": "./mux.mjs",

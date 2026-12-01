@@ -19,12 +19,95 @@ import {
   sendControlOk,
 } from './protocol.mjs';
 
-const DNS_CACHE_TTL_MS = 30_000;
-const MAX_DNS_CACHE_ENTRIES = 256;
+const DNS_CACHE_DEFAULT_TTL_MS = 60_000;
+const MAX_DNS_CACHE_ENTRIES = 1024;
 
-function dialExitTarget(host, port, connectTimeoutMs) {
+function createExitHostResolver(dnsServers = null) {
+  const resolver = new dns.promises.Resolver();
+  if (dnsServers) {
+    const list = (Array.isArray(dnsServers) ? dnsServers : String(dnsServers).split(','))
+      .map((s) => String(s || '').trim().replace(/^udp:\/\//, ''))
+      .filter(Boolean);
+    if (list.length > 0) {
+      resolver.setServers(list);
+    }
+  }
+
+  const cache = new Map(); // host -> { address, family, expiresAt }
+  const inflight = new Map();
+
+  async function lookupUncached(host) {
+    try {
+      const v4 = await resolver.resolve4(host, { ttl: true });
+      if (v4 && v4.length > 0) {
+        const ttlSec = Math.min(Math.max(v4[0].ttl || 60, 10), 3600);
+        return { address: v4[0].address, family: 4, ttlMs: ttlSec * 1000 };
+      }
+    } catch {}
+
+    try {
+      const all = await dns.promises.lookup(host, { all: true });
+      const chosen = all.find((r) => r.family === 4) || all[0];
+      if (chosen) {
+        return { address: chosen.address, family: chosen.family, ttlMs: DNS_CACHE_DEFAULT_TTL_MS };
+      }
+    } catch {}
+
+    const v6 = await resolver.resolve6(host, { ttl: true });
+    if (v6 && v6.length > 0) {
+      const ttlSec = Math.min(Math.max(v6[0].ttl || 60, 10), 3600);
+      return { address: v6[0].address, family: 6, ttlMs: ttlSec * 1000 };
+    }
+    throw new Error(`No DNS records found for ${host}`);
+  }
+
+  return {
+    async resolve(host, atyp = ATYP_DOMAIN) {
+      if (atyp === ATYP_IPV6) return { address: host, family: 6 };
+      const ipVer = net.isIP(host);
+      if (ipVer !== 0) return { address: host, family: ipVer };
+
+      const key = host.toLowerCase();
+      if (key === 'localhost') return { address: '127.0.0.1', family: 4 };
+
+      const now = Date.now();
+      const hit = cache.get(key);
+      if (hit && hit.expiresAt > now) {
+        cache.delete(key);
+        cache.set(key, hit);
+        return hit;
+      }
+
+      let p = inflight.get(key);
+      if (!p) {
+        p = lookupUncached(key).finally(() => inflight.delete(key));
+        inflight.set(key, p);
+      }
+
+      const res = await p;
+      const entry = {
+        address: res.address,
+        family: res.family,
+        expiresAt: Date.now() + res.ttlMs,
+      };
+      if (cache.size >= MAX_DNS_CACHE_ENTRIES) {
+        const oldest = cache.keys().next().value;
+        if (oldest !== undefined) cache.delete(oldest);
+      }
+      cache.set(key, entry);
+      return entry;
+    },
+    clear() {
+      cache.clear();
+      inflight.clear();
+    },
+  };
+}
+
+async function dialExitTarget(host, port, connectTimeoutMs, hostResolver) {
+  const { address } = hostResolver ? await hostResolver.resolve(host) : { address: host };
   return new Promise((resolve, reject) => {
-    const targetSocket = net.connect({ host, port, allowHalfOpen: true });
+    const targetSocket = net.connect({ host: address, port, allowHalfOpen: true });
     targetSocket.setNoDelay?.(true);
 
     const timer = setTimeout(() => {
@@ -44,11 +127,10 @@ function dialExitTarget(host, port, connectTimeoutMs) {
   });
 }
 
-function createUdpAssociation(muxSession, stream, { allowTarget, udpIdleTimeoutMs, onExitRequest, peerInfo }) {
+function createUdpAssociation(muxSession, stream, { allowTarget, udpIdleTimeoutMs, hostResolver, onExitRequest, peerInfo }) {
   const channelId = stream.id;
   let closed = false;
   let lastActive = Date.now();
-  const dnsCache = new Map();
 
   const udp4 = dgram.createSocket('udp4');
   let udp6 = null;
@@ -99,7 +181,6 @@ function createUdpAssociation(muxSession, stream, { allowTarget, udpIdleTimeoutM
     if (closed) return;
     closed = true;
     clearInterval(idleTimer);
-    dnsCache.clear();
     try { udp4.close(); } catch {}
     if (udp6) {
       try { udp6.close(); } catch {}
@@ -112,29 +193,6 @@ function createUdpAssociation(muxSession, stream, { allowTarget, udpIdleTimeoutM
   muxSession.once('close', cleanup);
 
   let loggedFirst = false;
-
-  async function resolveHost(host, atyp) {
-    if (atyp === ATYP_IPV6) return { address: host, family: 6 };
-    if (atyp !== ATYP_DOMAIN) return { address: host, family: 4 };
-
-    const cached = dnsCache.get(host);
-    if (cached && cached.expiresAt > Date.now()) {
-      return cached;
-    }
-    const records = await dns.promises.lookup(host, { all: true });
-    // Prefer IPv4 when available so dual-stack domains work reliably even on IPv4-only exit VPSes
-    const chosen = records.find((r) => r.family === 4) || records[0];
-    if (!chosen) {
-      throw new Error(`No DNS records found for ${host}`);
-    }
-    if (dnsCache.size >= MAX_DNS_CACHE_ENTRIES) {
-      const oldestKey = dnsCache.keys().next().value;
-      dnsCache.delete(oldestKey);
-    }
-    const entry = { address: chosen.address, family: chosen.family, expiresAt: Date.now() + DNS_CACHE_TTL_MS };
-    dnsCache.set(host, entry);
-    return entry;
-  }
 
   return {
     cleanup,
@@ -166,7 +224,7 @@ function createUdpAssociation(muxSession, stream, { allowTarget, udpIdleTimeoutM
       }
 
       try {
-        const { address, family } = await resolveHost(host, atyp);
+        const { address, family } = await hostResolver.resolve(host, atyp);
         if (closed) return;
         if (family === 6) {
           if (udp6) udp6.send(data, port, address);
@@ -190,6 +248,7 @@ export function createExitServer(options = {}) {
     allowUdp = true,
     allowTarget = null,
     tunGateway = null,
+    dnsServers = null,
     tlsCert = null,
     tlsKey = null,
     fallback = null,
@@ -197,6 +256,8 @@ export function createExitServer(options = {}) {
     wsPath = undefined,
     onExitRequest = null,
   } = options;
+
+  const hostResolver = createExitHostResolver(dnsServers);
 
   const server = createServer({
     key,
@@ -264,6 +325,7 @@ export function createExitServer(options = {}) {
               const assoc = createUdpAssociation(muxSession, stream, {
                 allowTarget,
                 udpIdleTimeoutMs,
+                hostResolver,
                 onExitRequest,
                 peerInfo,
               });
@@ -329,7 +391,7 @@ export function createExitServer(options = {}) {
             }
 
             try {
-              const targetSocket = await dialExitTarget(host, port, connectTimeoutMs);
+              const targetSocket = await dialExitTarget(host, port, connectTimeoutMs, hostResolver);
               if (stream.destroyed) {
                 targetSocket.destroy();
                 return;
@@ -372,7 +434,7 @@ export function createExitServer(options = {}) {
         });
       }
 
-      const targetSocket = await dialExitTarget(host, port, connectTimeoutMs);
+      const targetSocket = await dialExitTarget(host, port, connectTimeoutMs, hostResolver);
       if (innerTunnel.destroyed) {
         targetSocket.destroy();
         return;

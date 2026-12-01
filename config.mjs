@@ -124,6 +124,7 @@ export function loadProxyRoleConfig(configPath) {
       auth: resolveKeySpecFromConfig(config.auth ?? config.authorizedKeys, baseDir),
       open: config.open !== undefined ? Boolean(config.open) : undefined,
       udp: config.udp !== undefined ? Boolean(config.udp) : undefined,
+      dnsServers: config.dnsServers ?? config.dns?.servers ?? undefined,
       tun,
       tlsCert: resolvePathFromConfig(config.tlsCert ?? tlsBlock.cert, baseDir),
       tlsKey: resolvePathFromConfig(config.tlsKey ?? tlsBlock.key, baseDir),
@@ -177,6 +178,23 @@ export function loadProxyRoleConfig(configPath) {
         configure: config.tun.configure !== undefined ? Boolean(config.tun.configure) : true,
         exclude: resolveRouteListFromConfig(config.tun.exclude, baseDir),
         routes: resolveRouteListFromConfig(config.tun.routes, baseDir),
+        dns: config.tun.dns !== undefined ? Boolean(config.tun.dns) : undefined,
+      };
+    }
+
+    // DNS: false/null, string listen endpoint, or { listen, upstream, direct, aaaa, tlsInsecure }
+    let dns = undefined;
+    if (config.dns === false || config.dns === null) {
+      dns = false;
+    } else if (typeof config.dns === 'string' && config.dns.trim()) {
+      dns = { listen: resolveEndpointFromConfig(config.dns, baseDir) };
+    } else if (config.dns && typeof config.dns === 'object') {
+      dns = {
+        listen: config.dns.listen ? resolveEndpointFromConfig(config.dns.listen, baseDir) : null,
+        upstream: config.dns.upstream || undefined,
+        direct: config.dns.direct || undefined,
+        aaaa: config.dns.aaaa !== undefined ? Boolean(config.dns.aaaa) : undefined,
+        tlsInsecure: config.dns.tlsInsecure !== undefined ? Boolean(config.dns.tlsInsecure) : undefined,
       };
     }
 
@@ -195,6 +213,7 @@ export function loadProxyRoleConfig(configPath) {
       socks,
       socksAuth,
       tun,
+      dns,
       hops,
       exit,
       tlsCa: resolvePathFromConfig(config.tlsCa ?? tlsBlock.ca, baseDir),
