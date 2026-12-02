@@ -16,7 +16,7 @@ const WS_ACTIVE_RX_WINDOW_MS = 50;
 const MAX_HTTP_UPGRADE_HEADER = 16 * 1024;
 
 // Modern browser-aligned cipher suite order (TLS 1.3 AES-128 first, ECDHE AEAD + standard fallback)
-const BROWSER_TLS_CIPHERS = [
+export const BROWSER_TLS_CIPHERS = [
   'TLS_AES_128_GCM_SHA256',
   'TLS_AES_256_GCM_SHA384',
   'TLS_CHACHA20_POLY1305_SHA256',
@@ -34,7 +34,7 @@ const BROWSER_TLS_CIPHERS = [
   'AES256-SHA',
 ].join(':');
 
-const DEFAULT_ECDH_CURVES = (() => {
+export const DEFAULT_ECDH_CURVES = (() => {
   const [osslMaj, osslMin] = String(process.versions.openssl || '')
     .split('.')
     .map((part) => parseInt(part, 10));

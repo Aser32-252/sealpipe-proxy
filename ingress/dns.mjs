@@ -7,6 +7,10 @@ import {
   loadPrivateKey,
   parseEndpoint,
 } from '../tunnel.mjs';
+import {
+  BROWSER_TLS_CIPHERS,
+  DEFAULT_ECDH_CURVES,
+} from '../transport.mjs';
 import { decodeUdpPacket } from '../protocol.mjs';
 import { getMode } from '../modes/index.mjs';
 import { MuxCircuitPool } from '../pool.mjs';
@@ -567,6 +571,10 @@ function createDohClient({ connectStream, upstream, tlsCa, tlsInsecure, timeoutM
       const tlsSock = tls.connect({
         socket: rawStream,
         servername: upstream.servername,
+        ciphers: BROWSER_TLS_CIPHERS,
+        ecdhCurve: DEFAULT_ECDH_CURVES,
+        minVersion: 'TLSv1.2',
+        requestOCSP: true,
         ALPNProtocols: ['http/1.1'],
         ca: tlsCa,
         rejectUnauthorized: !tlsInsecure,

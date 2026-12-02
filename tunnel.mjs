@@ -792,8 +792,8 @@ export class TunnelSocket extends Duplex {
         break;
       }
       case MSG_EOF: {
-        if (plaintext.length !== 0) {
-          throw new ProtocolError('Non-empty EOF frame', 'ERR_INVALID_EOF');
+        if (plaintext.length > 256) {
+          throw new ProtocolError('Oversized EOF frame', 'ERR_INVALID_EOF');
         }
         if (this._remoteEofReceived) {
           throw new ProtocolError('Duplicate EOF frame', 'ERR_DUPLICATE_EOF');
@@ -833,7 +833,7 @@ export class TunnelSocket extends Duplex {
         break;
       }
       case MSG_REKEY: {
-        if (plaintext.length !== 1 || (plaintext[0] !== 0 && plaintext[0] !== 1)) {
+        if (plaintext.length < 1 || plaintext.length > 256 || (plaintext[0] !== 0 && plaintext[0] !== 1)) {
           throw new ProtocolError('Malformed MSG_REKEY payload', 'ERR_INVALID_REKEY');
         }
         const requestPeerUpdate = plaintext[0] === 1;
@@ -870,11 +870,20 @@ export class TunnelSocket extends Duplex {
     return true;
   }
 
+  _buildChaffRawFrame(minPad = 8, maxPad = 64) {
+    const padLen = crypto.randomInt(minPad, maxPad + 1);
+    const chaffBody = Buffer.allocUnsafe(1 + padLen);
+    chaffBody[0] = padLen;
+    crypto.randomFillSync(chaffBody, 1, padLen);
+    return this._sendCipher.encryptFrame(MSG_DATA_PAD, chaffBody);
+  }
+
   _performSendRekey(requestPeerUpdate) {
     const flagBuf = Buffer.from([requestPeerUpdate ? 1 : 0]);
-    const rawFrame = this._sendCipher.encryptFrame(MSG_REKEY, flagBuf);
+    const chaffRaw = this._maxSmallPad > 0 ? this._buildChaffRawFrame(8, 64) : null;
+    const rekeyRaw = this._sendCipher.encryptFrame(MSG_REKEY, flagBuf);
     this._lastActivityAt = Date.now();
-    this.rawSocket.write(rawFrame);
+    this.rawSocket.write(chaffRaw ? Buffer.concat([chaffRaw, rekeyRaw]) : rekeyRaw);
 
     this._sendCipher.ratchet();
     this.sendEpoch = this._sendCipher.epoch;
@@ -887,20 +896,30 @@ export class TunnelSocket extends Duplex {
     let body = slice;
 
     if (this._maxSmallPad > 0) {
-      let padLen = 0;
       if (slice.length < SMALL_FRAME_PAD_THRESHOLD) {
-        padLen = crypto.randomInt(1, this._maxSmallPad + 1);
-      } else if (slice.length <= MTU_FRAME_PAD_THRESHOLD) {
-        padLen = crypto.randomInt(0, Math.min(12, this._maxSmallPad) + 1);
-      }
-
-      if (padLen > 0) {
+        const padLen = crypto.randomInt(1, this._maxSmallPad + 1);
         frameType = MSG_DATA_PAD;
         const padded = Buffer.allocUnsafe(1 + slice.length + padLen);
         padded[0] = padLen;
         slice.copy(padded, 1);
         crypto.randomFillSync(padded, 1 + slice.length, padLen);
         body = padded;
+      } else if (slice.length <= MTU_FRAME_PAD_THRESHOLD) {
+        // Uniform shift delta in [0..maxShift] with zero +1B gap:
+        // delta = 0 -> MSG_DATA (+0B); delta = 1..maxShift -> MSG_DATA_PAD with padLen = delta - 1 (+1..+maxShift B)
+        const maxShift = Math.min(13, this._maxSmallPad + 1);
+        const delta = crypto.randomInt(0, maxShift + 1);
+        if (delta > 0) {
+          const padLen = delta - 1;
+          frameType = MSG_DATA_PAD;
+          const padded = Buffer.allocUnsafe(1 + slice.length + padLen);
+          padded[0] = padLen;
+          slice.copy(padded, 1);
+          if (padLen > 0) {
+            crypto.randomFillSync(padded, 1 + slice.length, padLen);
+          }
+          body = padded;
+        }
       }
     }
 
@@ -1088,7 +1107,15 @@ export class TunnelSocket extends Duplex {
 
     try {
       this._localEofSent = true;
-      const flushed = this._sendEncryptedFrame(MSG_EOF, Buffer.alloc(0));
+      let flushed;
+      if (this._maxSmallPad > 0) {
+        const chaffRaw = this._buildChaffRawFrame(8, 64);
+        const eofRaw = this._sendCipher.encryptFrame(MSG_EOF, Buffer.alloc(0));
+        this._lastActivityAt = Date.now();
+        flushed = this.rawSocket.write(Buffer.concat([chaffRaw, eofRaw]));
+      } else {
+        flushed = this._sendEncryptedFrame(MSG_EOF, Buffer.alloc(0));
+      }
       const afterFlush = () => {
         this._maybeCloseRawTransport();
         callback();

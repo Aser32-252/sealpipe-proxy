@@ -1,6 +1,6 @@
 {
   "name": "sealpipe-proxy",
-  "version": "2.4.3",
+  "version": "2.4.4",
   "description": "Zero-dependency modular multi-hop HTTP, SOCKS5 (+UDP), DNS (+DoH) & cross-platform TUN proxy/VPN (Linux, Windows, macOS)",
   "license": "AGPL-3.0-only",
   "contributors": [
