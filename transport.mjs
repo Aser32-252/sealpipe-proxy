@@ -35,12 +35,19 @@ const BROWSER_TLS_CIPHERS = [
 ].join(':');
 
 const DEFAULT_ECDH_CURVES = (() => {
-  try {
-    tls.createSecureContext({ ecdhCurve: 'X25519MLKEM768:X25519:P-256:P-384' });
-    return 'X25519MLKEM768:X25519:P-256:P-384';
-  } catch {
-    return 'X25519:P-256:P-384';
+  const [osslMaj, osslMin] = String(process.versions.openssl || '')
+    .split('.')
+    .map((part) => parseInt(part, 10));
+  if (osslMaj > 3 || (osslMaj === 3 && osslMin >= 5)) {
+    try {
+      tls.createSecureContext({ ecdhCurve: 'X25519MLKEM768:X25519:P-256:P-384' });
+      return 'X25519MLKEM768:X25519:P-256:P-384';
+    } catch {
+      // Drain any residual OpenSSL thread-local error queue entry left by SetECDHCurve
+      try { crypto.createPrivateKey(''); } catch {}
+    }
   }
+  return 'X25519:P-256:P-384';
 })();
 
 // Byte-identical stock nginx 404 body (avoids custom Shodan/Censys HTML fingerprints when --fallback is unset)
