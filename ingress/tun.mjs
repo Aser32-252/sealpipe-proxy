@@ -649,6 +649,8 @@ public static class SealPipeWintunBridge {
     return Marshal.GetDelegateForFunctionPointer(p, typeof(T)) as T;
   }
 
+  private static volatile bool _running = true;
+
   private static bool ReadExact(Stream s, byte[] buf, int count) {
     int off = 0;
     while (off < count) {
@@ -710,13 +712,13 @@ public static class SealPipeWintunBridge {
       stdout.Write(readyBytes, 0, readyBytes.Length);
       stdout.Flush();
 
-      volatile bool running = true;
+      _running = true;
       Thread rxThread = new Thread(() => {
         byte[] outFrame = new byte[65538];
         try {
-          while (running) {
+          while (_running) {
             bool wroteAny = false;
-            while (running) {
+            while (_running) {
               uint pktSize;
               IntPtr pktPtr = recvPacket(session, out pktSize);
               if (pktPtr == IntPtr.Zero) break;
@@ -733,7 +735,7 @@ public static class SealPipeWintunBridge {
               }
             }
             if (wroteAny) stdout.Flush();
-            if (running) WaitForSingleObject(readEvent, 200);
+            if (_running) WaitForSingleObject(readEvent, 100);
           }
         } catch {}
       });
@@ -753,9 +755,9 @@ public static class SealPipeWintunBridge {
         }
       }
 
-      running = false;
+      _running = false;
       SetEvent(readEvent);
-      rxThread.Join(400);
+      rxThread.Join(300);
       return 0;
     } finally {
       if (session != IntPtr.Zero) endSession(session);
@@ -830,11 +832,22 @@ async function openWindowsWintunDevice(ifname = 'sp0', options = {}) {
     configureImpl({ ip, prefixLen = 24, mtu = 1400 }) {
       const parsed = parseIpv4Cidr(`${ip}/${prefixLen}`);
       const netmask = prefixLenToIpv4Netmask(parsed.prefixLen);
-      execFileSync(
-        'netsh',
-        ['interface', 'ipv4', 'set', 'address', `name=${actualName}`, 'source=static', `addr=${parsed.ip}`, `mask=${netmask}`, 'gateway=none'],
-        { stdio: 'ignore', windowsHide: true },
-      );
+      const addrArgs = [
+        'interface', 'ipv4', 'set', 'address',
+        `name=${actualName}`, 'source=static', `addr=${parsed.ip}`, `mask=${netmask}`, 'gateway=none',
+      ];
+      let addrOk = false;
+      for (let attempt = 0; attempt < 12; attempt++) {
+        const res = spawnSync('netsh', addrArgs, { stdio: 'ignore', windowsHide: true });
+        if (res.status === 0) {
+          addrOk = true;
+          break;
+        }
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 150);
+      }
+      if (!addrOk) {
+        execFileSync('netsh', addrArgs, { stdio: 'ignore', windowsHide: true });
+      }
       spawnSync(
         'netsh',
         ['interface', 'ipv4', 'set', 'subinterface', actualName, `mtu=${mtu}`, 'store=active'],
@@ -1469,9 +1482,14 @@ function resolveWindowsInterfaceIndex(tunName, runCmd) {
   const res = runCmd('netsh', ['interface', 'ipv4', 'show', 'interfaces']);
   if (res.status === 0 && res.stdout) {
     for (const rawLine of res.stdout.split(/\r?\n/)) {
-      const m = rawLine.trim().match(/^(\d+)\s+\d+\s+\d+\s+\S+\s+(.+)$/);
-      if (m && m[2].trim().toLowerCase() === tunName.toLowerCase()) {
-        return m[1];
+      const trimmed = rawLine.trim();
+      const idxMatch = trimmed.match(/^(\d+)\s+\d+\s+\d+\s+/);
+      if (!idxMatch) continue;
+      const rest = trimmed.slice(idxMatch[0].length);
+      const cols = rest.split(/\s{2,}/);
+      const nameCol = cols[cols.length - 1].trim();
+      if (nameCol.toLowerCase() === tunName.toLowerCase()) {
+        return idxMatch[1];
       }
     }
   }
