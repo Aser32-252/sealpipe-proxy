@@ -1391,11 +1391,11 @@ export function parseWindowsRoutePrintGateway(stdout, excludeIfIp = '') {
   let best = null;
   for (const rawLine of stdout.split(/\r?\n/)) {
     const parts = rawLine.trim().split(/\s+/);
-    // Active route line: 0.0.0.0   0.0.0.0   192.168.1.1   192.168.1.42   25
+    // Active route line: 0.0.0.0   0.0.0.0   <Gateway | On-link | localized>   <InterfaceIP>   <Metric>
     if (parts.length >= 5 && parts[0] === '0.0.0.0' && parts[1] === '0.0.0.0') {
-      const gw = parts[2];
-      const ifIp = parts[3];
-      const metric = Number(parts[4]);
+      const metric = Number(parts[parts.length - 1]);
+      const ifIp = parts[parts.length - 2];
+      const gw = parts.slice(2, parts.length - 2).join(' ');
       if (net.isIP(gw) === 4 && net.isIP(ifIp) === 4 && ifIp !== excludeIfIp && Number.isFinite(metric)) {
         if (!best || metric < best.metric) {
           best = { via: gw, dev: ifIp, ifAddr: ifIp, metric };
@@ -1888,7 +1888,18 @@ export async function createLocalTun(options = {}) {
 
   getMode(mode);
 
-  const excludeDomainRules = compileDomainRules(exclude);
+  // Automatically exclude the entry hop hostname from TUN DNS & routing so reconnects never deadlock on TUN DNS
+  const entryEndpointSpec = hops.length > 0 ? hops[0].endpoint : exit?.endpoint;
+  const entryParsedEp = entryEndpointSpec ? parseEndpoint(entryEndpointSpec, '') : null;
+  const entryDomainToBypass = (entryParsedEp?.host && net.isIP(entryParsedEp.host) === 0 && entryParsedEp.host !== 'localhost')
+    ? entryParsedEp.host
+    : null;
+  const baseExcludeList = Array.isArray(exclude) ? [...exclude] : (exclude ? [exclude] : []);
+  if (defaultRoute && entryDomainToBypass && !baseExcludeList.includes(entryDomainToBypass)) {
+    baseExcludeList.push(entryDomainToBypass);
+  }
+
+  const excludeDomainRules = compileDomainRules(baseExcludeList);
   const includeDomainRules = compileDomainRules(routes);
   const hasExcludeDomains = excludeDomainRules.exact.size > 0 || excludeDomainRules.suffixes.length > 0;
   const hasIncludeDomains = includeDomainRules.exact.size > 0 || includeDomainRules.suffixes.length > 0;
@@ -1900,8 +1911,8 @@ export async function createLocalTun(options = {}) {
   }
 
   // Resolve exclude & include targets BEFORE altering system routes so local DNS resolves cleanly
-  const excludeCidrs = exclude && (Array.isArray(exclude) ? exclude.length > 0 : Boolean(exclude))
-    ? await resolveTunRouteTargets(exclude)
+  const excludeCidrs = baseExcludeList.length > 0
+    ? await resolveTunRouteTargets(baseExcludeList)
     : [];
   if (defaultRoute && effectiveDirectDns && !effectiveDirectDns.startsWith('https://')) {
     const directHost = effectiveDirectDns.replace(/^(udp|tcp):\/\//, '').split(':')[0];
@@ -1949,6 +1960,8 @@ export async function createLocalTun(options = {}) {
   let routeController = null;
   let cleanupSystemDns = null;
   let configuredOnce = false;
+  let lastConfiguredIp = null;
+  let lastConfiguredMtu = 0;
   let gatewayIpUint32 = 0;
   let currentEffectiveMtu = mtu || 1400;
 
@@ -2057,8 +2070,10 @@ export async function createLocalTun(options = {}) {
     gatewayIpUint32 = gatewayIp ? ipv4ToUint32(gatewayIp) : 0;
     currentEffectiveMtu = effectiveMtu;
 
-    if (configure) {
+    if (configure && (!configuredOnce || assignedIp !== lastConfiguredIp || effectiveMtu !== lastConfiguredMtu)) {
       tun.configure({ ip: assignedIp, gatewayIp, prefixLen, mtu: effectiveMtu });
+      lastConfiguredIp = assignedIp;
+      lastConfiguredMtu = effectiveMtu;
     }
     if (
       configure &&

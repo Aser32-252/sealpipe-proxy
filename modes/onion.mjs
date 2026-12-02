@@ -50,13 +50,25 @@ export async function openOnionCircuit(options) {
       tlsInsecure: options.tlsInsecure,
     });
     layers.push(current);
-    await waitSecureConnect(current);
+    try {
+      await waitSecureConnect(current);
+    } catch (err) {
+      const label = typeof first.endpoint === 'string' ? first.endpoint : formatEndpoint(first.endpoint);
+      err.message = `[hop #1 ${label}] ${err.message}`;
+      throw err;
+    }
 
     // Telescope nested TunnelSocket layers inside each preceding tunnel
     for (let i = 1; i < chain.length; i++) {
       const targetHop = chain[i];
+      const hopLabel = typeof targetHop.endpoint === 'string' ? targetHop.endpoint : formatEndpoint(targetHop.endpoint);
       current.write(encodeControlRequest(CMD_EXTEND, { next: targetHop.endpoint }));
-      await readControlResponse(current, handshakeTimeoutMs);
+      try {
+        await readControlResponse(current, handshakeTimeoutMs);
+      } catch (err) {
+        err.message = `[extend -> hop #${i + 1} ${hopLabel}] ${err.message}`;
+        throw err;
+      }
 
       const isInnermost = i === chain.length - 1;
       const nested = new TunnelSocket(current, {
@@ -69,7 +81,12 @@ export async function openOnionCircuit(options) {
         trafficPadding: isInnermost ? false : 24,
       });
       layers.push(nested);
-      await waitSecureConnect(nested);
+      try {
+        await waitSecureConnect(nested);
+      } catch (err) {
+        err.message = `[hop #${i + 1} ${hopLabel}] ${err.message}`;
+        throw err;
+      }
       current = nested;
     }
 

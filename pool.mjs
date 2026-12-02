@@ -1,7 +1,10 @@
+import dns from 'node:dns';
+import net from 'node:net';
 import {
   MuxSession,
   loadAuthorizedKeys,
   loadPrivateKey,
+  parseEndpoint,
 } from './tunnel.mjs';
 import {
   CMD_EXIT_MUX,
@@ -64,6 +67,46 @@ export class MuxCircuitPool {
     this._retiringSessions = new Set();
     this._rr = 0;
     this._closed = false;
+    this._cachedEntryIp = null;
+  }
+
+  async _resolveEntryOverride(rawEndpoint) {
+    if (!rawEndpoint || typeof rawEndpoint === 'object') return rawEndpoint;
+    let parsed;
+    try {
+      parsed = parseEndpoint(rawEndpoint, '');
+    } catch {
+      return rawEndpoint;
+    }
+    if (!parsed.host || parsed.path || net.isIP(parsed.host) !== 0 || parsed.host === 'localhost') {
+      return rawEndpoint;
+    }
+
+    // Attempt a bounded 1.5s lookup; if OS DNS is temporarily unreachable (e.g. during TUN reconnect),
+    // seamlessly fall back to the last working entry IP while preserving TLS SNI / WS Host!
+    try {
+      const resolved = await Promise.race([
+        dns.promises.lookup(parsed.host, { family: 4 }),
+        new Promise((_, reject) => {
+          const t = setTimeout(() => reject(new Error('Entry DNS lookup timeout')), 1_500);
+          t.unref?.();
+        }),
+      ]);
+      if (resolved?.address) {
+        this._cachedEntryIp = resolved.address;
+      }
+    } catch {
+      // Fall through to cached IP if available
+    }
+
+    if (this._cachedEntryIp) {
+      return {
+        ...parsed,
+        host: this._cachedEntryIp,
+        servername: parsed.servername || parsed.host,
+      };
+    }
+    return rawEndpoint;
   }
 
   _retireSlotSession(slot, session) {
@@ -162,14 +205,30 @@ export class MuxCircuitPool {
     }
 
     slot.connecting = (async () => {
-      const circuit = await openProxyCircuit({
-        mode: this._mode,
-        key: this._key,
-        hops: this._hops,
-        exit: this._exit,
-        handshakeTimeoutMs: this._handshakeTimeoutMs,
-        ...this._tlsOpts,
-      });
+      let effectiveHops = this._hops;
+      let effectiveExit = this._exit;
+      if (this._hops.length > 0) {
+        const resolvedFirst = await this._resolveEntryOverride(this._hops[0].endpoint);
+        effectiveHops = [{ ...this._hops[0], endpoint: resolvedFirst }, ...this._hops.slice(1)];
+      } else {
+        const resolvedExit = await this._resolveEntryOverride(this._exit.endpoint);
+        effectiveExit = { ...this._exit, endpoint: resolvedExit };
+      }
+
+      let circuit;
+      try {
+        circuit = await openProxyCircuit({
+          mode: this._mode,
+          key: this._key,
+          hops: effectiveHops,
+          exit: effectiveExit,
+          handshakeTimeoutMs: this._handshakeTimeoutMs,
+          ...this._tlsOpts,
+        });
+      } catch (err) {
+        slot.connecting = null;
+        throw err;
+      }
 
       try {
         circuit.write(encodeControlRequest(CMD_EXIT_MUX, {}));

@@ -48,7 +48,13 @@ export async function openPtpCircuit(options) {
   });
 
   try {
-    await waitSecureConnect(firstTunnel);
+    try {
+      await waitSecureConnect(firstTunnel);
+    } catch (err) {
+      const label = typeof first.endpoint === 'string' ? first.endpoint : formatEndpoint(first.endpoint);
+      err.message = `[hop #1 ${label}] ${err.message}`;
+      throw err;
+    }
 
     if (chain.length > 1) {
       const restChain = chain.slice(1).map((h) => {
@@ -60,7 +66,7 @@ export async function openPtpCircuit(options) {
         };
       });
       firstTunnel.write(encodeControlRequest(CMD_PTP_CHAIN, { chain: restChain }));
-      await readControlResponse(firstTunnel, handshakeTimeoutMs);
+      await readControlResponse(firstTunnel, handshakeTimeoutMs * chain.length + 2_000);
       firstTunnel.resume();
     }
 
@@ -110,11 +116,16 @@ export async function handlePtpDynamicRelay({ request, leftover, inTunnel, relay
   });
 
   try {
-    await waitSecureConnect(outTunnel);
+    try {
+      await waitSecureConnect(outTunnel);
+    } catch (err) {
+      err.message = `[relay -> ${formatEndpoint(nextEp)}] ${err.message}`;
+      throw err;
+    }
 
     if (restChain.length > 0) {
       outTunnel.write(encodeControlRequest(CMD_PTP_CHAIN, { chain: restChain }));
-      await readControlResponse(outTunnel, connectTimeoutMs);
+      await readControlResponse(outTunnel, connectTimeoutMs * (restChain.length + 1) + 1_500);
     }
 
     if (inTunnel.destroyed) {
